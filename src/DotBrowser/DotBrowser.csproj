@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>dotbrowser</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <StripSymbols>true</StripSymbols>
+    <OptimizationPreference>Size</OptimizationPreference>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DotBrowser.Core\DotBrowser.Core.csproj" />
+    <ProjectReference Include="..\DotBrowser.Protocols\DotBrowser.Protocols.csproj" />
+  </ItemGroup>
+</Project>

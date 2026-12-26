@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DotBrowser.Core/DotBrowser.Core.csproj" />
+    <Project Path="src/DotBrowser.Protocols/DotBrowser.Protocols.csproj" />
+    <Project Path="src/DotBrowser/DotBrowser.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DotBrowser.Tests/DotBrowser.Tests.csproj" />
+  </Folder>
+</Solution>

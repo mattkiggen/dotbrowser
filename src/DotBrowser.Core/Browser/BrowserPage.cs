@@ -1,0 +1,1121 @@
+using System.Net;
+using System.Text;
+using DotBrowser.Core.Css;
+using DotBrowser.Core.Dom;
+using DotBrowser.Core.Extraction;
+using DotBrowser.Core.JavaScript;
+using DotBrowser.Core.Layout;
+using DotBrowser.Core.Network;
+using DotBrowser.Core.Rendering;
+
+namespace DotBrowser.Core.Browser;
+
+public sealed class BrowserPage
+{
+    private const int MaxPendingNavigations = 10;
+
+    private readonly List<HistoryEntry> _history = [];
+    private int _historyIndex = -1;
+
+    private readonly List<JsConsoleEntry> _consoleLogs = [];
+    private readonly List<NetworkLogEntry> _networkLogs = [];
+    private readonly List<string> _initScripts = [];
+    private readonly List<CssStylesheet> _stylesheets = [];
+
+    private JsRuntime? _jsRuntime;
+    private JsHostCallbacks? _jsCallbacks;
+    private Dictionary<DomElement, ComputedStyle>? _cachedStyles;
+    private LayoutTree? _cachedLayout;
+    private AccessibilitySnapshot? _lastSnapshot;
+    private string? _pendingNavigationUrl;
+    private bool _pendingReload;
+    private int _pendingHistoryDelta;
+
+    private sealed record HistoryEntry(string Url, string? InlineHtml);
+
+    public string Id { get; }
+    public BrowserContext Context { get; }
+    public string Url { get; private set; } = "about:blank";
+    public string Title => Document.Title;
+    public int StatusCode { get; private set; } = 200;
+    public int ViewportWidth { get; private set; }
+    public int ViewportHeight { get; private set; }
+    public bool JavaScriptEnabled { get; set; }
+    public DomDocument Document { get; private set; }
+
+    public IReadOnlyList<JsConsoleEntry> ConsoleLogs => _consoleLogs;
+    public IReadOnlyList<NetworkLogEntry> NetworkLogs => _networkLogs;
+    public IReadOnlyList<CssStylesheet> Stylesheets => _stylesheets;
+    public bool CanGoBack => _historyIndex > 0;
+    public bool CanGoForward => _historyIndex >= 0 && _historyIndex < _history.Count - 1;
+
+    internal BrowserPage(BrowserContext context, string id)
+    {
+        Context = context;
+        Id = id;
+        ViewportWidth = Math.Max(1, context.Options.ViewportWidth);
+        ViewportHeight = Math.Max(1, context.Options.ViewportHeight);
+        JavaScriptEnabled = context.Options.JavaScriptEnabled;
+        Document = HtmlParser.Parse("<!DOCTYPE html><html><head></head><body></body></html>", "about:blank");
+    }
+
+    public async Task NavigateAsync(string url, CancellationToken cancellationToken = default)
+    {
+        var resolved = BrowserNetworkClient.ResolveUrl(Url, url);
+        if (string.IsNullOrWhiteSpace(resolved))
+        {
+            resolved = "about:blank";
+        }
+
+        await NavigateInternalAsync(resolved, addToHistory: true, redirectDepth: 0, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task SetContentAsync(string html, string url = "about:blank", CancellationToken cancellationToken = default)
+    {
+        var normalizedUrl = string.IsNullOrWhiteSpace(url) ? "about:blank" : url;
+        Url = normalizedUrl;
+        StatusCode = 200;
+        PushHistory(normalizedUrl, html);
+        await LoadHtmlDocumentAsync(html ?? string.Empty, normalizedUrl, loadExternalResources: !normalizedUrl.StartsWith("about:", StringComparison.OrdinalIgnoreCase), redirectDepth: 0, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task ReloadAsync(CancellationToken cancellationToken = default)
+    {
+        if (_historyIndex >= 0 && _historyIndex < _history.Count)
+        {
+            var current = _history[_historyIndex];
+            if (current.InlineHtml is not null)
+            {
+                await LoadHtmlDocumentAsync(current.InlineHtml, current.Url, loadExternalResources: !current.Url.StartsWith("about:", StringComparison.OrdinalIgnoreCase), redirectDepth: 0, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await NavigateInternalAsync(Url, addToHistory: false, redirectDepth: 0, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<bool> GoBackAsync(CancellationToken cancellationToken = default)
+    {
+        if (!CanGoBack)
+        {
+            return false;
+        }
+
+        _historyIndex--;
+        await LoadHistoryEntryAsync(_history[_historyIndex], cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<bool> GoForwardAsync(CancellationToken cancellationToken = default)
+    {
+        if (!CanGoForward)
+        {
+            return false;
+        }
+
+        _historyIndex++;
+        await LoadHistoryEntryAsync(_history[_historyIndex], cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public void SetViewport(int width, int height)
+    {
+        ViewportWidth = Math.Max(1, width);
+        ViewportHeight = Math.Max(1, height);
+        InvalidateLayout();
+    }
+
+    public void AddInitScript(string script)
+    {
+        if (!string.IsNullOrEmpty(script))
+        {
+            _initScripts.Add(script);
+        }
+    }
+
+    public void SetExtraHeaders(IReadOnlyDictionary<string, string> headers)
+    {
+        Context.Network.SetExtraHeaders(headers);
+    }
+
+    public void SetUserAgent(string userAgent)
+    {
+        Context.Network.SetUserAgent(userAgent);
+    }
+
+    public JsValue Evaluate(string script)
+    {
+        EnsureJsRuntime();
+        var result = _jsRuntime!.Evaluate(script);
+        _jsRuntime.DrainMicrotasksAndTimers();
+        InvalidateLayout();
+        return result;
+    }
+
+    public string EvaluateToJson(string script)
+    {
+        EnsureJsRuntime();
+        var result = _jsRuntime!.Evaluate(script);
+        _jsRuntime.DrainMicrotasksAndTimers();
+        InvalidateLayout();
+        return _jsRuntime.ToJsonString(result);
+    }
+
+    public DomElement? ResolveTarget(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return null;
+        }
+
+        var trimmed = target.Trim();
+        if (trimmed.StartsWith("@e", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_lastSnapshot is not null &&
+                _lastSnapshot.ElementRefs.TryGetValue(trimmed, out var cachedEl))
+            {
+                return cachedEl;
+            }
+
+            var fresh = GetAccessibilitySnapshot();
+            if (fresh.ElementRefs.TryGetValue(trimmed, out var freshEl))
+            {
+                return freshEl;
+            }
+
+            return null;
+        }
+
+        return CssSelector.QuerySelector(Document, trimmed);
+    }
+
+    public async Task<bool> ClickAsync(string target, CancellationToken cancellationToken = default)
+    {
+        var element = ResolveTarget(target);
+        if (element is null)
+        {
+            return false;
+        }
+
+        await ActivateElementAsync(element, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<bool> ClickAtAsync(float x, float y, CancellationToken cancellationToken = default)
+    {
+        var layout = RenderLayout();
+        var element = layout.HitTest(x, y);
+        if (element is null)
+        {
+            return false;
+        }
+
+        await ActivateElementAsync(element, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public Task<bool> FillAsync(string target, string value, CancellationToken cancellationToken = default)
+    {
+        var element = ResolveTarget(target);
+        if (element is null)
+        {
+            return Task.FromResult(false);
+        }
+
+        DispatchEventIfEnabled(element, "focus", bubbles: false, cancelable: false);
+        element.Value = value ?? string.Empty;
+        DispatchEventIfEnabled(element, "input", bubbles: true, cancelable: false);
+        DispatchEventIfEnabled(element, "change", bubbles: true, cancelable: false);
+        DrainJsAndInvalidate();
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> SelectOptionAsync(string target, string valueOrLabel, CancellationToken cancellationToken = default)
+    {
+        var element = ResolveTarget(target);
+        if (element is null || element.TagName != "select")
+        {
+            return Task.FromResult(false);
+        }
+
+        var options = CssSelector.QuerySelectorAll(element, "option");
+        DomElement? matched = null;
+
+        foreach (var opt in options)
+        {
+            var optVal = opt.GetAttribute("value");
+            if (optVal is not null && optVal.Equals(valueOrLabel, StringComparison.Ordinal))
+            {
+                matched = opt;
+                break;
+            }
+        }
+
+        if (matched is null)
+        {
+            foreach (var opt in options)
+            {
+                var optText = opt.TextContent.Trim();
+                if (optText.Equals(valueOrLabel, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = opt;
+                    break;
+                }
+            }
+        }
+
+        if (matched is null)
+        {
+            return Task.FromResult(false);
+        }
+
+        foreach (var opt in options)
+        {
+            if (ReferenceEquals(opt, matched))
+            {
+                opt.SetAttribute("selected", string.Empty);
+            }
+            else
+            {
+                opt.RemoveAttribute("selected");
+            }
+        }
+
+        element.Value = matched.GetAttribute("value") ?? matched.TextContent.Trim();
+        DispatchEventIfEnabled(element, "input", bubbles: true, cancelable: false);
+        DispatchEventIfEnabled(element, "change", bubbles: true, cancelable: false);
+        DrainJsAndInvalidate();
+        return Task.FromResult(true);
+    }
+
+    public async Task PressKeyAsync(string key, string? target = null, CancellationToken cancellationToken = default)
+    {
+        var el = !string.IsNullOrWhiteSpace(target)
+            ? ResolveTarget(target)
+            : Document.Body ?? Document.DocumentElement;
+
+        if (el is null)
+        {
+            return;
+        }
+
+        var keyDownPrevented = DispatchEventIfEnabled(el, "keydown", bubbles: true, cancelable: true);
+        if (!keyDownPrevented && (key.Length == 1 || key.Equals("Enter", StringComparison.OrdinalIgnoreCase)))
+        {
+            DispatchEventIfEnabled(el, "keypress", bubbles: true, cancelable: true);
+        }
+        DispatchEventIfEnabled(el, "keyup", bubbles: true, cancelable: true);
+
+        if (!keyDownPrevented &&
+            key.Equals("Enter", StringComparison.OrdinalIgnoreCase) &&
+            el.TagName == "input")
+        {
+            var form = FindEnclosingTag(el, "form");
+            if (form is not null)
+            {
+                await SubmitFormAsync(form, el, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        DrainJsAndInvalidate();
+        await ProcessPendingNavigationAsync(redirectDepth: 0, cancellationToken).ConfigureAwait(false);
+    }
+
+    public LayoutTree RenderLayout()
+    {
+        if (_cachedLayout is not null)
+        {
+            return _cachedLayout;
+        }
+
+        var styles = EnsureStyles();
+        _cachedLayout = LayoutEngine.ComputeLayout(Document, styles, ViewportWidth, ViewportHeight);
+        return _cachedLayout;
+    }
+
+    public byte[] ScreenshotPng(bool fullPage = false, LayoutRect? clip = null)
+    {
+        var layout = RenderLayout();
+        var image = SoftwareRasterizer.Render(layout, ViewportWidth, ViewportHeight, fullPage, clip);
+        return PngEncoder.Encode(image.RgbaPixels, image.Width, image.Height);
+    }
+
+    public byte[] PrintPdf()
+    {
+        var layout = RenderLayout();
+        return PdfWriter.RenderPdf(layout, ViewportWidth, ViewportHeight);
+    }
+
+    public string ToMarkdown() => MarkdownConverter.Convert(Document, Url);
+
+    public string GetHtml() => HtmlSerializer.SerializeOuterHtml(Document);
+
+    public string GetText() => HtmlSerializer.GetVisibleText(Document);
+
+    public IReadOnlyList<PageLink> GetLinks()
+    {
+        var anchors = CssSelector.QuerySelectorAll(Document, "a[href]");
+        var links = new List<PageLink>(anchors.Count);
+        foreach (var a in anchors)
+        {
+            var rawHref = a.GetAttribute("href");
+            if (string.IsNullOrWhiteSpace(rawHref))
+            {
+                continue;
+            }
+
+            var resolved = BrowserNetworkClient.ResolveUrl(Url, rawHref);
+            var text = HtmlSerializer.GetVisibleText(a).Trim();
+            links.Add(new PageLink(text, resolved));
+        }
+        return links;
+    }
+
+    public AccessibilitySnapshot GetAccessibilitySnapshot(bool interactiveOnly = false)
+    {
+        var styles = EnsureStyles();
+        var snapshot = AccessibilityTree.Capture(Document, styles, interactiveOnly);
+        _lastSnapshot = snapshot;
+        return snapshot;
+    }
+
+    public string Extract(string specJson) => StructuredExtractor.ExtractJson(Document, specJson, Url);
+
+    private async Task LoadHistoryEntryAsync(HistoryEntry entry, CancellationToken cancellationToken)
+    {
+        if (entry.InlineHtml is not null)
+        {
+            Url = entry.Url;
+            StatusCode = 200;
+            await LoadHtmlDocumentAsync(entry.InlineHtml, entry.Url, loadExternalResources: !entry.Url.StartsWith("about:", StringComparison.OrdinalIgnoreCase), redirectDepth: 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            await NavigateInternalAsync(entry.Url, addToHistory: false, redirectDepth: 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task NavigateInternalAsync(
+        string url,
+        bool addToHistory,
+        int redirectDepth,
+        CancellationToken cancellationToken)
+    {
+        var response = await FetchTrackedAsync(url, "GET", cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        await LoadNetworkResponseAsync(response, addToHistory, redirectDepth, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task LoadNetworkResponseAsync(
+        NetworkResponse response,
+        bool addToHistory,
+        int redirectDepth,
+        CancellationToken cancellationToken)
+    {
+        Url = response.Url;
+        StatusCode = response.StatusCode;
+
+        if (addToHistory)
+        {
+            PushHistory(response.Url, inlineHtml: null);
+        }
+
+        string html;
+        if (response.IsPlainText || response.IsJson)
+        {
+            var encoded = WebUtility.HtmlEncode(response.GetBodyAsString());
+            var titleEncoded = WebUtility.HtmlEncode(response.Url);
+            html = $"<!DOCTYPE html><html><head><title>{titleEncoded}</title></head><body><pre>{encoded}</pre></body></html>";
+        }
+        else
+        {
+            html = response.GetBodyAsString();
+        }
+
+        await LoadHtmlDocumentAsync(html, response.Url, loadExternalResources: true, redirectDepth, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task LoadHtmlDocumentAsync(
+        string html,
+        string baseUrl,
+        bool loadExternalResources,
+        int redirectDepth,
+        CancellationToken cancellationToken)
+    {
+        Document = HtmlParser.Parse(html, baseUrl);
+        _stylesheets.Clear();
+        _consoleLogs.Clear();
+        _lastSnapshot = null;
+        _pendingNavigationUrl = null;
+        _pendingReload = false;
+        _pendingHistoryDelta = 0;
+        InvalidateLayout();
+
+        await LoadStylesheetsAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
+
+        if (JavaScriptEnabled)
+        {
+            InitializeJsRuntime();
+            RunInitScripts();
+            await ExecuteScriptsAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
+            DrainJsAndInvalidate();
+
+            DispatchEventIfEnabled(Document, "DOMContentLoaded", bubbles: true, cancelable: false);
+            DispatchEventIfEnabled(Document, "load", bubbles: false, cancelable: false);
+            DrainJsAndInvalidate();
+
+            await ProcessPendingNavigationAsync(redirectDepth, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            _jsRuntime = null;
+            _jsCallbacks = null;
+        }
+    }
+
+    private async Task LoadStylesheetsAsync(bool loadExternalResources, CancellationToken cancellationToken)
+    {
+        var styleEls = CssSelector.QuerySelectorAll(Document, "style");
+        foreach (var styleEl in styleEls)
+        {
+            var cssText = styleEl.TextContent;
+            if (!string.IsNullOrWhiteSpace(cssText))
+            {
+                _stylesheets.Add(CssParser.ParseStylesheet(cssText));
+            }
+        }
+
+        if (!loadExternalResources)
+        {
+            return;
+        }
+
+        var linkEls = CssSelector.QuerySelectorAll(Document, "link[rel][href]");
+        foreach (var linkEl in linkEls)
+        {
+            var rel = linkEl.GetAttribute("rel") ?? string.Empty;
+            if (!rel.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                    .Any(r => r.Equals("stylesheet", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            var href = linkEl.GetAttribute("href");
+            if (string.IsNullOrWhiteSpace(href))
+            {
+                continue;
+            }
+
+            var resolved = BrowserNetworkClient.ResolveUrl(Url, href);
+            try
+            {
+                var cssResp = await FetchTrackedAsync(resolved, "GET", cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (cssResp.IsSuccessStatusCode)
+                {
+                    var cssText = cssResp.GetBodyAsString();
+                    if (!string.IsNullOrWhiteSpace(cssText))
+                    {
+                        _stylesheets.Add(CssParser.ParseStylesheet(cssText));
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException)
+            {
+                _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+            }
+        }
+    }
+
+    private void InitializeJsRuntime()
+    {
+        _jsRuntime = new JsRuntime();
+        _jsCallbacks = new JsHostCallbacks
+        {
+            OnConsole = entry => _consoleLogs.Add(entry),
+            OnNavigate = targetUrl => _pendingNavigationUrl = targetUrl,
+            OnReload = () => _pendingReload = true,
+            OnHistoryGo = delta => _pendingHistoryDelta = delta,
+            FetchSync = (fetchUrl, method, headers, body) =>
+            {
+                var resolved = BrowserNetworkClient.ResolveUrl(Url, fetchUrl);
+                var bodyBytes = body is not null ? Encoding.UTF8.GetBytes(body) : null;
+                string? contentType = null;
+                if (headers is not null)
+                {
+                    foreach (var (k, v) in headers)
+                    {
+                        if (k.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+                        {
+                            contentType = v;
+                            break;
+                        }
+                    }
+                }
+
+                var beforeCount = Context.Network.Logs.Count;
+                var resp = Context.Network.FetchSync(resolved, method, headers, bodyBytes, contentType);
+                CaptureNewNetworkLogs(beforeCount);
+
+                var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (k, v) in resp.Headers)
+                {
+                    respHeaders[k] = v;
+                }
+
+                return new JsFetchResponse(resp.StatusCode, resp.StatusText, resp.GetBodyAsString(), respHeaders, resp.Url);
+            },
+            GetBoundingClientRect = hostObj =>
+            {
+                if (hostObj is DomElement domEl)
+                {
+                    var rect = RenderLayout().GetBoundingRect(domEl);
+                    return (rect.X, rect.Y, rect.Width, rect.Height);
+                }
+                return (0, 0, 0, 0);
+            },
+            GetViewportSize = () => (ViewportWidth, ViewportHeight),
+            GetUrl = () => Url,
+            GetUserAgent = () => Context.Network.UserAgent,
+            GetCookies = () =>
+            {
+                if (Uri.TryCreate(Url, UriKind.Absolute, out var uri))
+                {
+                    return Context.Cookies.GetCookieHeader(uri);
+                }
+                return string.Empty;
+            },
+            SetCookie = header =>
+            {
+                if (Uri.TryCreate(Url, UriKind.Absolute, out var uri))
+                {
+                    Context.Cookies.SetFromHeader(uri, header);
+                }
+            },
+            OnAlert = message => _consoleLogs.Add(new JsConsoleEntry("info", $"[alert] {message}", DateTimeOffset.UtcNow)),
+            OnDomMutated = InvalidateLayout,
+        };
+
+        DomBindings.Attach(_jsRuntime, Document, _jsCallbacks);
+    }
+
+    private void EnsureJsRuntime()
+    {
+        if (_jsRuntime is null)
+        {
+            InitializeJsRuntime();
+        }
+    }
+
+    private void RunInitScripts()
+    {
+        if (_jsRuntime is null)
+        {
+            return;
+        }
+
+        foreach (var script in _initScripts)
+        {
+            ExecuteScriptSafely(script, "<init>");
+        }
+    }
+
+    private async Task ExecuteScriptsAsync(bool loadExternalResources, CancellationToken cancellationToken)
+    {
+        if (_jsRuntime is null)
+        {
+            return;
+        }
+
+        var scripts = CssSelector.QuerySelectorAll(Document, "script");
+        foreach (var scriptEl in scripts)
+        {
+            if (!IsExecutableScriptType(scriptEl.GetAttribute("type")))
+            {
+                continue;
+            }
+
+            var src = scriptEl.GetAttribute("src");
+            if (!string.IsNullOrWhiteSpace(src))
+            {
+                if (!loadExternalResources)
+                {
+                    continue;
+                }
+
+                var resolved = BrowserNetworkClient.ResolveUrl(Url, src);
+                try
+                {
+                    var resp = await FetchTrackedAsync(resolved, "GET", cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        ExecuteScriptSafely(resp.GetBodyAsString(), resolved);
+                    }
+                    else
+                    {
+                        _consoleLogs.Add(new JsConsoleEntry("warn", $"Script {resolved} returned HTTP {resp.StatusCode}", DateTimeOffset.UtcNow));
+                    }
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException)
+                {
+                    _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load script {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                }
+            }
+            else
+            {
+                var inline = scriptEl.TextContent;
+                if (!string.IsNullOrWhiteSpace(inline))
+                {
+                    ExecuteScriptSafely(inline, Url);
+                }
+            }
+        }
+    }
+
+    private void ExecuteScriptSafely(string code, string source)
+    {
+        if (_jsRuntime is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _jsRuntime.Evaluate(code);
+        }
+        catch (Exception ex)
+        {
+            _consoleLogs.Add(new JsConsoleEntry("error", $"Script error in {source}: {ex.Message}", DateTimeOffset.UtcNow));
+        }
+    }
+
+    private static bool IsExecutableScriptType(string? typeAttr)
+    {
+        if (string.IsNullOrWhiteSpace(typeAttr))
+        {
+            return true;
+        }
+
+        var normalized = typeAttr.Trim().ToLowerInvariant();
+        return normalized is "text/javascript" or "application/javascript" or "text/ecmascript"
+            or "application/ecmascript" or "module";
+    }
+
+    private async Task ActivateElementAsync(DomElement element, CancellationToken cancellationToken)
+    {
+        var defaultPrevented = DispatchEventIfEnabled(element, "click", bubbles: true, cancelable: true);
+        if (defaultPrevented)
+        {
+            DrainJsAndInvalidate();
+            await ProcessPendingNavigationAsync(redirectDepth: 0, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Handle <label for="..."> forwarding to control.
+        if (element.TagName == "label")
+        {
+            var forId = element.GetAttribute("for");
+            if (!string.IsNullOrEmpty(forId))
+            {
+                var target = Document.GetElementById(forId);
+                if (target is not null && !ReferenceEquals(target, element))
+                {
+                    await ActivateElementAsync(target, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        if (element.TagName == "input")
+        {
+            var inputType = (element.GetAttribute("type") ?? "text").ToLowerInvariant();
+            if (inputType == "checkbox")
+            {
+                element.Checked = !element.Checked;
+                DispatchEventIfEnabled(element, "input", bubbles: true, cancelable: false);
+                DispatchEventIfEnabled(element, "change", bubbles: true, cancelable: false);
+                DrainJsAndInvalidate();
+                return;
+            }
+
+            if (inputType == "radio")
+            {
+                var name = element.GetAttribute("name");
+                if (!string.IsNullOrEmpty(name))
+                {
+                    var scope = (DomNode?)FindEnclosingTag(element, "form") ?? Document;
+                    foreach (var other in CssSelector.QuerySelectorAll(scope, "input[type=\"radio\"]"))
+                    {
+                        if (string.Equals(other.GetAttribute("name"), name, StringComparison.Ordinal))
+                        {
+                            other.Checked = false;
+                        }
+                    }
+                }
+                element.Checked = true;
+                DispatchEventIfEnabled(element, "input", bubbles: true, cancelable: false);
+                DispatchEventIfEnabled(element, "change", bubbles: true, cancelable: false);
+                DrainJsAndInvalidate();
+                return;
+            }
+
+            if (inputType == "submit")
+            {
+                var form = FindEnclosingTag(element, "form");
+                if (form is not null)
+                {
+                    await SubmitFormAsync(form, element, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            if (inputType == "reset")
+            {
+                var form = FindEnclosingTag(element, "form");
+                if (form is not null)
+                {
+                    ResetForm(form);
+                    return;
+                }
+            }
+        }
+
+        if (element.TagName == "button")
+        {
+            var btnType = (element.GetAttribute("type") ?? "submit").ToLowerInvariant();
+            var form = FindEnclosingTag(element, "form");
+            if (form is not null)
+            {
+                if (btnType == "reset")
+                {
+                    ResetForm(form);
+                    return;
+                }
+                if (btnType != "button")
+                {
+                    await SubmitFormAsync(form, element, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        var anchor = element.TagName == "a" && element.HasAttribute("href")
+            ? element
+            : FindEnclosingTag(element, "a");
+
+        if (anchor is not null)
+        {
+            var href = anchor.GetAttribute("href");
+            if (!string.IsNullOrWhiteSpace(href))
+            {
+                if (href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (JavaScriptEnabled)
+                    {
+                        var jsCode = Uri.UnescapeDataString(href["javascript:".Length..]);
+                        ExecuteScriptSafely(jsCode, href);
+                        DrainJsAndInvalidate();
+                        await ProcessPendingNavigationAsync(redirectDepth: 0, cancellationToken).ConfigureAwait(false);
+                    }
+                    return;
+                }
+
+                if (!href.StartsWith('#'))
+                {
+                    var resolved = BrowserNetworkClient.ResolveUrl(Url, href);
+                    await NavigateInternalAsync(resolved, addToHistory: true, redirectDepth: 0, cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        DrainJsAndInvalidate();
+        await ProcessPendingNavigationAsync(redirectDepth: 0, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SubmitFormAsync(DomElement form, DomElement? submitter, CancellationToken cancellationToken)
+    {
+        var prevented = DispatchEventIfEnabled(form, "submit", bubbles: true, cancelable: true);
+        if (prevented)
+        {
+            DrainJsAndInvalidate();
+            await ProcessPendingNavigationAsync(redirectDepth: 0, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var pairs = CollectFormData(form, submitter);
+        var encodedPairs = string.Join('&', pairs.Select(p =>
+            $"{Uri.EscapeDataString(p.Key)}={Uri.EscapeDataString(p.Value)}"));
+
+        var method = (form.GetAttribute("method") ?? "GET").Trim().ToUpperInvariant();
+        var actionAttr = form.GetAttribute("action");
+        var actionUrl = string.IsNullOrWhiteSpace(actionAttr)
+            ? Url
+            : BrowserNetworkClient.ResolveUrl(Url, actionAttr);
+
+        if (method == "POST")
+        {
+            var bodyBytes = Encoding.UTF8.GetBytes(encodedPairs);
+            var response = await FetchTrackedAsync(
+                    actionUrl,
+                    "POST",
+                    body: bodyBytes,
+                    contentType: "application/x-www-form-urlencoded",
+                    cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            await LoadNetworkResponseAsync(response, addToHistory: true, redirectDepth: 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            var hashIdx = actionUrl.IndexOf('#');
+            var fragment = hashIdx >= 0 ? actionUrl[hashIdx..] : string.Empty;
+            var withoutHash = hashIdx >= 0 ? actionUrl[..hashIdx] : actionUrl;
+            var queryIdx = withoutHash.IndexOf('?');
+            var baseUrl = queryIdx >= 0 ? withoutHash[..queryIdx] : withoutHash;
+
+            var targetUrl = string.IsNullOrEmpty(encodedPairs)
+                ? baseUrl + fragment
+                : $"{baseUrl}?{encodedPairs}{fragment}";
+
+            await NavigateInternalAsync(targetUrl, addToHistory: true, redirectDepth: 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static List<KeyValuePair<string, string>> CollectFormData(DomElement form, DomElement? submitter)
+    {
+        var result = new List<KeyValuePair<string, string>>();
+        var controls = CssSelector.QuerySelectorAll(form, "input, textarea, select, button");
+
+        foreach (var ctrl in controls)
+        {
+            if (ctrl.Disabled)
+            {
+                continue;
+            }
+
+            var name = ctrl.GetAttribute("name");
+            if (string.IsNullOrEmpty(name))
+            {
+                continue;
+            }
+
+            if (ctrl.TagName == "input")
+            {
+                var type = (ctrl.GetAttribute("type") ?? "text").ToLowerInvariant();
+                if (type is "button" or "reset" or "file" or "image")
+                {
+                    continue;
+                }
+                if (type == "submit" && !ReferenceEquals(ctrl, submitter))
+                {
+                    continue;
+                }
+                if (type is "checkbox" or "radio")
+                {
+                    if (!ctrl.Checked)
+                    {
+                        continue;
+                    }
+                    var val = ctrl.GetAttribute("value");
+                    result.Add(new KeyValuePair<string, string>(name, string.IsNullOrEmpty(val) ? "on" : val));
+                    continue;
+                }
+                result.Add(new KeyValuePair<string, string>(name, ctrl.Value));
+            }
+            else if (ctrl.TagName == "button")
+            {
+                if (ReferenceEquals(ctrl, submitter))
+                {
+                    result.Add(new KeyValuePair<string, string>(name, ctrl.GetAttribute("value") ?? string.Empty));
+                }
+            }
+            else if (ctrl.TagName == "textarea")
+            {
+                result.Add(new KeyValuePair<string, string>(name, ctrl.Value));
+            }
+            else if (ctrl.TagName == "select")
+            {
+                result.Add(new KeyValuePair<string, string>(name, ctrl.Value));
+            }
+        }
+
+        return result;
+    }
+
+    private void ResetForm(DomElement form)
+    {
+        foreach (var ctrl in CssSelector.QuerySelectorAll(form, "input, textarea, select"))
+        {
+            if (ctrl.TagName == "input")
+            {
+                var type = (ctrl.GetAttribute("type") ?? "text").ToLowerInvariant();
+                if (type is "checkbox" or "radio")
+                {
+                    ctrl.Checked = ctrl.HasAttribute("checked");
+                }
+                else
+                {
+                    ctrl.Value = ctrl.GetAttribute("value") ?? string.Empty;
+                }
+            }
+            else if (ctrl.TagName == "textarea")
+            {
+                ctrl.Value = ctrl.TextContent;
+            }
+        }
+        DispatchEventIfEnabled(form, "reset", bubbles: true, cancelable: false);
+        DrainJsAndInvalidate();
+    }
+
+    private async Task ProcessPendingNavigationAsync(int redirectDepth, CancellationToken cancellationToken)
+    {
+        if (redirectDepth >= MaxPendingNavigations)
+        {
+            return;
+        }
+
+        if (_pendingReload)
+        {
+            _pendingReload = false;
+            await ReloadAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (_pendingHistoryDelta != 0)
+        {
+            var delta = _pendingHistoryDelta;
+            _pendingHistoryDelta = 0;
+            var targetIdx = _historyIndex + delta;
+            if (targetIdx >= 0 && targetIdx < _history.Count)
+            {
+                _historyIndex = targetIdx;
+                await LoadHistoryEntryAsync(_history[_historyIndex], cancellationToken).ConfigureAwait(false);
+            }
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_pendingNavigationUrl))
+        {
+            var nextUrl = BrowserNetworkClient.ResolveUrl(Url, _pendingNavigationUrl);
+            _pendingNavigationUrl = null;
+            await NavigateInternalAsync(nextUrl, addToHistory: true, redirectDepth + 1, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private bool DispatchEventIfEnabled(DomNode target, string eventType, bool bubbles, bool cancelable)
+    {
+        if (!JavaScriptEnabled || _jsRuntime is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return DomBindings.DispatchDomEvent(_jsRuntime, target, eventType, bubbles, cancelable);
+        }
+        catch (Exception ex)
+        {
+            _consoleLogs.Add(new JsConsoleEntry("error", $"Event '{eventType}' error: {ex.Message}", DateTimeOffset.UtcNow));
+            return false;
+        }
+    }
+
+    private void DrainJsAndInvalidate()
+    {
+        if (_jsRuntime is not null)
+        {
+            try
+            {
+                _jsRuntime.DrainMicrotasksAndTimers();
+            }
+            catch (Exception ex)
+            {
+                _consoleLogs.Add(new JsConsoleEntry("error", $"Microtask/timer error: {ex.Message}", DateTimeOffset.UtcNow));
+            }
+        }
+        InvalidateLayout();
+    }
+
+    private Dictionary<DomElement, ComputedStyle> EnsureStyles()
+    {
+        if (_cachedStyles is null)
+        {
+            _cachedStyles = StyleResolver.ComputeStyles(Document, _stylesheets, ViewportWidth, ViewportHeight);
+        }
+        return _cachedStyles;
+    }
+
+    private void InvalidateLayout()
+    {
+        _cachedStyles = null;
+        _cachedLayout = null;
+    }
+
+    private void PushHistory(string url, string? inlineHtml)
+    {
+        if (_historyIndex < _history.Count - 1)
+        {
+            _history.RemoveRange(_historyIndex + 1, _history.Count - _historyIndex - 1);
+        }
+        _history.Add(new HistoryEntry(url, inlineHtml));
+        _historyIndex = _history.Count - 1;
+    }
+
+    private async Task<NetworkResponse> FetchTrackedAsync(
+        string url,
+        string method,
+        IReadOnlyDictionary<string, string>? headers = null,
+        byte[]? body = null,
+        string? contentType = null,
+        CancellationToken cancellationToken = default)
+    {
+        var beforeCount = Context.Network.Logs.Count;
+        try
+        {
+            return await Context.Network.FetchAsync(url, method, headers, body, contentType, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            CaptureNewNetworkLogs(beforeCount);
+        }
+    }
+
+    private void CaptureNewNetworkLogs(int beforeCount)
+    {
+        var logs = Context.Network.Logs;
+        for (var i = beforeCount; i < logs.Count; i++)
+        {
+            _networkLogs.Add(logs[i]);
+        }
+    }
+
+    private static DomElement? FindEnclosingTag(DomElement start, string tagName)
+    {
+        var current = start.ParentNode;
+        while (current is DomElement el)
+        {
+            if (el.TagName == tagName)
+            {
+                return el;
+            }
+            current = el.ParentNode;
+        }
+        return null;
+    }
+}
