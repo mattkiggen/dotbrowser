@@ -456,6 +456,8 @@ public sealed class DomElement : DomNode
 
     public DomTokenList ClassList { get; }
 
+    public DomDocument? ContentDocument { get; set; }
+
     public string Id
     {
         get => GetAttribute("id") ?? string.Empty;

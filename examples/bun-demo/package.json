@@ -1,0 +1,10 @@
+{
+  "name": "dotbrowser-bun-demo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "bun run cdp-demo.ts",
+    "mcp-demo": "bun run mcp-demo.ts"
+  }
+}

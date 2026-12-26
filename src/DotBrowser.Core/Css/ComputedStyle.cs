@@ -451,12 +451,26 @@ public enum CssDisplay
     None
 }
 
+public sealed record CssBoxShadow(
+    float OffsetX,
+    float OffsetY,
+    float BlurRadius,
+    float SpreadRadius,
+    RgbaColor Color,
+    bool Inset);
+
+public sealed record CssLinearGradient(
+    float AngleDeg,
+    IReadOnlyList<(RgbaColor Color, float Stop)> Stops);
+
 public sealed class ComputedStyle
 {
     // Display & positioning
     public CssDisplay Display { get; set; } = CssDisplay.Inline;
     public string Visibility { get; set; } = "visible";
     public string Position { get; set; } = "static";
+    public string Float { get; set; } = "none";
+    public string Clear { get; set; } = "none";
     public string Overflow { get; set; } = "visible";
     public string BoxSizing { get; set; } = "content-box";
     public float Opacity { get; set; } = 1f;
@@ -507,9 +521,11 @@ public sealed class ComputedStyle
     public string BorderLeftStyle { get; set; } = "none";
     public float BorderRadius { get; set; }
 
-    // Color & background
+    // Color, background & shadows
     public RgbaColor Color { get; set; } = RgbaColor.Black;
     public RgbaColor BackgroundColor { get; set; } = RgbaColor.Transparent;
+    public CssLinearGradient? BackgroundGradient { get; set; }
+    public List<CssBoxShadow> BoxShadows { get; } = [];
 
     // Typography
     public float FontSize { get; set; } = 16f;
@@ -540,6 +556,12 @@ public sealed class ComputedStyle
     public float RowGap { get; set; }
     public float ColumnGap { get; set; }
 
+    // Grid
+    public string? GridTemplateColumns { get; set; }
+    public string? GridTemplateRows { get; set; }
+    public string? GridColumn { get; set; }
+    public string? GridRow { get; set; }
+
     // Table
     public string BorderCollapse { get; set; } = "separate";
     public float BorderSpacing { get; set; } = 2f;
@@ -553,6 +575,159 @@ public sealed class ComputedStyle
     public bool IsBlockLevel => Display is CssDisplay.Block or CssDisplay.Flex or CssDisplay.Grid or
         CssDisplay.Table or CssDisplay.ListItem or CssDisplay.TableRow or
         CssDisplay.TableRowGroup or CssDisplay.TableHeaderGroup or CssDisplay.TableFooterGroup;
+
+    public string GetCssPropertyValue(string kebabName)
+    {
+        if (string.IsNullOrWhiteSpace(kebabName))
+        {
+            return string.Empty;
+        }
+        var key = kebabName.Trim();
+        if (key.StartsWith("--", StringComparison.Ordinal))
+        {
+            return CustomProperties.TryGetValue(key, out var customVal) ? customVal : string.Empty;
+        }
+
+        return key.ToLowerInvariant() switch
+        {
+            "display" => Display switch
+            {
+                CssDisplay.Block => "block",
+                CssDisplay.Inline => "inline",
+                CssDisplay.InlineBlock => "inline-block",
+                CssDisplay.Flex => "flex",
+                CssDisplay.InlineFlex => "inline-flex",
+                CssDisplay.Grid => "grid",
+                CssDisplay.Table => "table",
+                CssDisplay.TableRow => "table-row",
+                CssDisplay.TableCell => "table-cell",
+                CssDisplay.TableRowGroup => "table-row-group",
+                CssDisplay.TableHeaderGroup => "table-header-group",
+                CssDisplay.TableFooterGroup => "table-footer-group",
+                CssDisplay.ListItem => "list-item",
+                CssDisplay.None => "none",
+                _ => "inline"
+            },
+            "visibility" => Visibility,
+            "position" => Position,
+            "float" => Float,
+            "clear" => Clear,
+            "overflow" or "overflow-x" or "overflow-y" => Overflow,
+            "box-sizing" => BoxSizing,
+            "opacity" => FormatNumber(Opacity),
+            "z-index" => ZIndex.ToString(CultureInfo.InvariantCulture),
+            "width" => Width.HasValue ? FormatPx(Width.Value) : WidthPercent.HasValue ? FormatPercent(WidthPercent.Value) : "auto",
+            "height" => Height.HasValue ? FormatPx(Height.Value) : HeightPercent.HasValue ? FormatPercent(HeightPercent.Value) : "auto",
+            "min-width" => MinWidth.HasValue ? FormatPx(MinWidth.Value) : "0px",
+            "min-height" => MinHeight.HasValue ? FormatPx(MinHeight.Value) : "0px",
+            "max-width" => MaxWidth.HasValue ? FormatPx(MaxWidth.Value) : "none",
+            "max-height" => MaxHeight.HasValue ? FormatPx(MaxHeight.Value) : "none",
+            "top" => Top.HasValue ? FormatPx(Top.Value) : "auto",
+            "right" => Right.HasValue ? FormatPx(Right.Value) : "auto",
+            "bottom" => Bottom.HasValue ? FormatPx(Bottom.Value) : "auto",
+            "left" => Left.HasValue ? FormatPx(Left.Value) : "auto",
+            "margin-top" => FormatPx(MarginTop),
+            "margin-right" => MarginRightAuto ? "auto" : FormatPx(MarginRight),
+            "margin-bottom" => FormatPx(MarginBottom),
+            "margin-left" => MarginLeftAuto ? "auto" : FormatPx(MarginLeft),
+            "margin" => $"{FormatPx(MarginTop)} {(MarginRightAuto ? "auto" : FormatPx(MarginRight))} {FormatPx(MarginBottom)} {(MarginLeftAuto ? "auto" : FormatPx(MarginLeft))}",
+            "padding-top" => FormatPx(PaddingTop),
+            "padding-right" => FormatPx(PaddingRight),
+            "padding-bottom" => FormatPx(PaddingBottom),
+            "padding-left" => FormatPx(PaddingLeft),
+            "padding" => $"{FormatPx(PaddingTop)} {FormatPx(PaddingRight)} {FormatPx(PaddingBottom)} {FormatPx(PaddingLeft)}",
+            "border-top-width" => FormatPx(BorderTopWidth),
+            "border-right-width" => FormatPx(BorderRightWidth),
+            "border-bottom-width" => FormatPx(BorderBottomWidth),
+            "border-left-width" => FormatPx(BorderLeftWidth),
+            "border-width" => $"{FormatPx(BorderTopWidth)} {FormatPx(BorderRightWidth)} {FormatPx(BorderBottomWidth)} {FormatPx(BorderLeftWidth)}",
+            "border-top-color" => BorderTopColor.ToCssString(),
+            "border-right-color" => BorderRightColor.ToCssString(),
+            "border-bottom-color" => BorderBottomColor.ToCssString(),
+            "border-left-color" => BorderLeftColor.ToCssString(),
+            "border-color" => BorderTopColor.ToCssString(),
+            "border-top-style" => BorderTopStyle,
+            "border-right-style" => BorderRightStyle,
+            "border-bottom-style" => BorderBottomStyle,
+            "border-left-style" => BorderLeftStyle,
+            "border-style" => BorderTopStyle,
+            "border-radius" => FormatPx(BorderRadius),
+            "color" => Color.ToCssString(),
+            "background-color" => BackgroundColor.ToCssString(),
+            "background-image" => FormatBackgroundGradient(BackgroundGradient),
+            "box-shadow" => FormatBoxShadows(BoxShadows),
+            "font-size" => FormatPx(FontSize),
+            "font-weight" => FontWeight.ToString(CultureInfo.InvariantCulture),
+            "font-style" => FontStyle,
+            "font-family" => FontFamily,
+            "line-height" => FormatPx(LineHeight),
+            "text-align" => TextAlign,
+            "text-decoration" or "text-decoration-line" => TextDecoration,
+            "text-transform" => TextTransform,
+            "white-space" => WhiteSpace,
+            "letter-spacing" => LetterSpacing == 0 ? "normal" : FormatPx(LetterSpacing),
+            "list-style-type" => ListStyleType,
+            "flex-direction" => FlexDirection,
+            "flex-wrap" => FlexWrap,
+            "justify-content" => JustifyContent,
+            "align-items" => AlignItems,
+            "align-self" => AlignSelf,
+            "flex-grow" => FormatNumber(FlexGrow),
+            "flex-shrink" => FormatNumber(FlexShrink),
+            "flex-basis" => FlexBasis.HasValue ? FormatPx(FlexBasis.Value) : "auto",
+            "gap" => FormatPx(Gap),
+            "row-gap" => FormatPx(RowGap),
+            "column-gap" => FormatPx(ColumnGap),
+            "grid-template-columns" => GridTemplateColumns ?? "none",
+            "grid-template-rows" => GridTemplateRows ?? "none",
+            "grid-column" => GridColumn ?? "auto",
+            "grid-row" => GridRow ?? "auto",
+            "border-collapse" => BorderCollapse,
+            "border-spacing" => FormatPx(BorderSpacing),
+            "vertical-align" => VerticalAlign,
+            _ => string.Empty
+        };
+    }
+
+    private static string FormatNumber(float value)
+        => Math.Round(value, 3).ToString(CultureInfo.InvariantCulture);
+
+    private static string FormatPx(float value)
+        => $"{Math.Round(value, 2).ToString(CultureInfo.InvariantCulture)}px";
+
+    private static string FormatPercent(float ratio)
+        => $"{Math.Round(ratio * 100f, 2).ToString(CultureInfo.InvariantCulture)}%";
+
+    private static string FormatBoxShadows(List<CssBoxShadow> shadows)
+    {
+        if (shadows.Count == 0)
+        {
+            return "none";
+        }
+        var parts = new string[shadows.Count];
+        for (var i = 0; i < shadows.Count; i++)
+        {
+            var s = shadows[i];
+            var inset = s.Inset ? "inset " : string.Empty;
+            parts[i] = $"{inset}{s.Color.ToCssString()} {FormatPx(s.OffsetX)} {FormatPx(s.OffsetY)} {FormatPx(s.BlurRadius)} {FormatPx(s.SpreadRadius)}";
+        }
+        return string.Join(", ", parts);
+    }
+
+    private static string FormatBackgroundGradient(CssLinearGradient? gradient)
+    {
+        if (gradient is null || gradient.Stops.Count == 0)
+        {
+            return "none";
+        }
+        var stops = new string[gradient.Stops.Count];
+        for (var i = 0; i < gradient.Stops.Count; i++)
+        {
+            var (color, stop) = gradient.Stops[i];
+            stops[i] = $"{color.ToCssString()} {FormatPercent(stop)}";
+        }
+        return $"linear-gradient({FormatNumber(gradient.AngleDeg)}deg, {string.Join(", ", stops)})";
+    }
 }
 
 public static class StyleResolver
@@ -657,7 +832,7 @@ public static class StyleResolver
         var rootEl = document.DocumentElement;
         if (rootEl is not null)
         {
-            ComputeElementSubtree(rootEl, parentStyle: null, authorRules, viewportWidth, viewportHeight, ref rootFontSize, result);
+            ComputeElementSubtree(rootEl, parentStyle: null, authorRules, viewportWidth, viewportHeight, viewportWidth, viewportHeight, ref rootFontSize, result);
         }
 
         return result;
@@ -669,6 +844,8 @@ public static class StyleResolver
         List<CssRule> authorRules,
         int viewportWidth,
         int viewportHeight,
+        float containingWidth,
+        float containingHeight,
         ref float rootFontSize,
         Dictionary<DomElement, ComputedStyle> result)
     {
@@ -794,7 +971,7 @@ public static class StyleResolver
                 hasExplicitLineHeight = true;
                 lineHeightDecl = val;
             }
-            ApplyDeclaration(style, m.Property, val, parentStyle, rootFontSize, viewportWidth, viewportHeight);
+            ApplyDeclaration(style, m.Property, val, parentStyle, rootFontSize, viewportWidth, viewportHeight, containingWidth, containingHeight);
         }
 
         if (hasExplicitLineHeight)
@@ -810,11 +987,16 @@ public static class StyleResolver
 
         result[element] = style;
 
+        var childContainingWidth = style.Width
+            ?? (style.WidthPercent.HasValue ? containingWidth * style.WidthPercent.Value : Math.Max(0f, containingWidth - style.MarginLeft - style.MarginRight - style.PaddingLeft - style.PaddingRight - style.BorderLeftWidth - style.BorderRightWidth));
+        var childContainingHeight = style.Height
+            ?? (style.HeightPercent.HasValue ? containingHeight * style.HeightPercent.Value : containingHeight);
+
         for (var i = 0; i < element.ChildNodes.Count; i++)
         {
             if (element.ChildNodes[i] is DomElement child)
             {
-                ComputeElementSubtree(child, style, authorRules, viewportWidth, viewportHeight, ref rootFontSize, result);
+                ComputeElementSubtree(child, style, authorRules, viewportWidth, viewportHeight, childContainingWidth, childContainingHeight, ref rootFontSize, result);
             }
         }
     }
@@ -971,7 +1153,9 @@ public static class StyleResolver
         ComputedStyle? parent,
         float rootFontSize,
         int vw,
-        int vh)
+        int vh,
+        float containingWidth,
+        float containingHeight)
     {
         var val = rawValue.Trim();
         var lower = val.ToLowerInvariant();
@@ -1008,6 +1192,14 @@ public static class StyleResolver
                 if (lower is "static" or "relative" or "absolute" or "fixed" or "sticky") style.Position = lower;
                 break;
 
+            case "float":
+                if (lower is "none" or "left" or "right") style.Float = lower;
+                break;
+
+            case "clear":
+                if (lower is "none" or "left" or "right" or "both") style.Clear = lower;
+                break;
+
             case "overflow":
             case "overflow-x":
             case "overflow-y":
@@ -1016,6 +1208,10 @@ public static class StyleResolver
 
             case "box-sizing":
                 if (lower is "content-box" or "border-box") style.BoxSizing = lower;
+                break;
+
+            case "box-shadow":
+                ApplyBoxShadow(style, val, rootFontSize, vw, vh);
                 break;
 
             case "opacity":
@@ -1044,6 +1240,11 @@ public static class StyleResolver
                 else if (RgbaColor.TryParse(val, out var bg)) style.BackgroundColor = bg;
                 break;
 
+            case "background-image":
+                if (lower == "none") style.BackgroundGradient = null;
+                else if (TryParseLinearGradient(val, out var bgGrad)) style.BackgroundGradient = bgGrad;
+                break;
+
             case "background":
                 ApplyBackgroundShorthand(style, val);
                 break;
@@ -1051,84 +1252,88 @@ public static class StyleResolver
             case "width":
                 if (lower == "auto") { style.Width = null; style.WidthPercent = null; }
                 else if (TryParsePercent(lower, out var wp)) { style.WidthPercent = wp; style.Width = null; }
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var w)) { style.Width = w; style.WidthPercent = null; }
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var w)) { style.Width = w; style.WidthPercent = null; }
                 break;
 
             case "height":
                 if (lower == "auto") { style.Height = null; style.HeightPercent = null; }
                 else if (TryParsePercent(lower, out var hp)) { style.HeightPercent = hp; style.Height = null; }
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var h)) { style.Height = h; style.HeightPercent = null; }
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingHeight, out var h)) { style.Height = h; style.HeightPercent = null; }
                 break;
 
             case "min-width":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var minW)) style.MinWidth = minW;
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var minW)) style.MinWidth = minW;
                 break;
 
             case "min-height":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var minH)) style.MinHeight = minH;
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingHeight, out var minH)) style.MinHeight = minH;
                 break;
 
             case "max-width":
                 if (lower == "none") style.MaxWidth = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var maxW)) style.MaxWidth = maxW;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var maxW)) style.MaxWidth = maxW;
                 break;
 
             case "max-height":
                 if (lower == "none") style.MaxHeight = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var maxH)) style.MaxHeight = maxH;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingHeight, out var maxH)) style.MaxHeight = maxH;
                 break;
 
             case "top":
                 if (lower == "auto") style.Top = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var top)) style.Top = top;
+                else if (TryParsePercent(lower, out var topP)) style.Top = containingHeight * topP;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingHeight, out var top)) style.Top = top;
                 break;
             case "right":
                 if (lower == "auto") style.Right = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var right)) style.Right = right;
+                else if (TryParsePercent(lower, out var rightP)) style.Right = containingWidth * rightP;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var right)) style.Right = right;
                 break;
             case "bottom":
                 if (lower == "auto") style.Bottom = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var bottom)) style.Bottom = bottom;
+                else if (TryParsePercent(lower, out var bottomP)) style.Bottom = containingHeight * bottomP;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingHeight, out var bottom)) style.Bottom = bottom;
                 break;
             case "left":
                 if (lower == "auto") style.Left = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var left)) style.Left = left;
+                else if (TryParsePercent(lower, out var leftP)) style.Left = containingWidth * leftP;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var left)) style.Left = left;
                 break;
 
             case "margin":
-                ApplyMarginShorthand(style, lower, rootFontSize, vw, vh);
+                ApplyMarginShorthand(style, lower, rootFontSize, vw, vh, containingWidth);
                 break;
             case "margin-top":
                 if (lower == "auto") style.MarginTop = 0;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var mt)) style.MarginTop = mt;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var mt)) style.MarginTop = mt;
                 break;
             case "margin-right":
                 if (lower == "auto") { style.MarginRight = 0; style.MarginRightAuto = true; }
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var mr)) { style.MarginRight = mr; style.MarginRightAuto = false; }
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var mr)) { style.MarginRight = mr; style.MarginRightAuto = false; }
                 break;
             case "margin-bottom":
                 if (lower == "auto") style.MarginBottom = 0;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var mb)) style.MarginBottom = mb;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var mb)) style.MarginBottom = mb;
                 break;
             case "margin-left":
                 if (lower == "auto") { style.MarginLeft = 0; style.MarginLeftAuto = true; }
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var ml)) { style.MarginLeft = ml; style.MarginLeftAuto = false; }
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var ml)) { style.MarginLeft = ml; style.MarginLeftAuto = false; }
                 break;
 
             case "padding":
-                ApplyPaddingShorthand(style, lower, rootFontSize, vw, vh);
+                ApplyPaddingShorthand(style, lower, rootFontSize, vw, vh, containingWidth);
                 break;
             case "padding-top":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var pt)) style.PaddingTop = Math.Max(0, pt);
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pt)) style.PaddingTop = Math.Max(0, pt);
                 break;
             case "padding-right":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var pr)) style.PaddingRight = Math.Max(0, pr);
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pr)) style.PaddingRight = Math.Max(0, pr);
                 break;
             case "padding-bottom":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var pb)) style.PaddingBottom = Math.Max(0, pb);
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pb)) style.PaddingBottom = Math.Max(0, pb);
                 break;
             case "padding-left":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var pl)) style.PaddingLeft = Math.Max(0, pl);
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pl)) style.PaddingLeft = Math.Max(0, pl);
                 break;
 
             case "border":
@@ -1194,7 +1399,7 @@ public static class StyleResolver
             case "border-radius":
             {
                 var first = SplitCssTokens(lower);
-                if (first.Count > 0 && TryParseLength(first[0], style.FontSize, rootFontSize, vw, vh, out var br))
+                if (first.Count > 0 && TryParseLengthOrCalc(first[0], style.FontSize, rootFontSize, vw, vh, containingWidth, out var br))
                 {
                     style.BorderRadius = Math.Max(0, br);
                 }
@@ -1258,7 +1463,7 @@ public static class StyleResolver
 
             case "letter-spacing":
                 if (lower == "normal") style.LetterSpacing = 0;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var ls)) style.LetterSpacing = ls;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var ls)) style.LetterSpacing = ls;
                 break;
 
             case "list-style-type":
@@ -1316,7 +1521,7 @@ public static class StyleResolver
 
             case "flex-basis":
                 if (lower == "auto") style.FlexBasis = null;
-                else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var fb)) style.FlexBasis = fb;
+                else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var fb)) style.FlexBasis = fb;
                 break;
 
             case "flex":
@@ -1326,31 +1531,44 @@ public static class StyleResolver
             case "gap":
             {
                 var tokens = SplitCssTokens(lower);
-                if (tokens.Count >= 1 && TryParseLength(tokens[0], style.FontSize, rootFontSize, vw, vh, out var g1))
+                if (tokens.Count >= 1 && TryParseLengthOrCalc(tokens[0], style.FontSize, rootFontSize, vw, vh, containingWidth, out var g1))
                 {
                     style.Gap = Math.Max(0, g1);
                     style.RowGap = style.Gap;
                     style.ColumnGap = style.Gap;
                 }
-                if (tokens.Count >= 2 && TryParseLength(tokens[1], style.FontSize, rootFontSize, vw, vh, out var g2))
+                if (tokens.Count >= 2 && TryParseLengthOrCalc(tokens[1], style.FontSize, rootFontSize, vw, vh, containingWidth, out var g2))
                 {
                     style.ColumnGap = Math.Max(0, g2);
                 }
                 break;
             }
             case "row-gap":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var rg))
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingHeight, out var rg))
                 {
                     style.RowGap = Math.Max(0, rg);
                     style.Gap = style.RowGap;
                 }
                 break;
             case "column-gap":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var cg))
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var cg))
                 {
                     style.ColumnGap = Math.Max(0, cg);
                     if (style.Gap == 0) style.Gap = style.ColumnGap;
                 }
+                break;
+
+            case "grid-template-columns":
+                style.GridTemplateColumns = lower == "none" ? null : val;
+                break;
+            case "grid-template-rows":
+                style.GridTemplateRows = lower == "none" ? null : val;
+                break;
+            case "grid-column":
+                style.GridColumn = lower == "auto" ? null : val;
+                break;
+            case "grid-row":
+                style.GridRow = lower == "auto" ? null : val;
                 break;
 
             case "border-collapse":
@@ -1358,7 +1576,7 @@ public static class StyleResolver
                 break;
 
             case "border-spacing":
-                if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var bs)) style.BorderSpacing = Math.Max(0, bs);
+                if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, containingWidth, out var bs)) style.BorderSpacing = Math.Max(0, bs);
                 break;
 
             case "vertical-align":
@@ -1382,7 +1600,7 @@ public static class StyleResolver
         {
             style.LineHeight = style.FontSize * Math.Max(0.5f, multiplier);
         }
-        else if (TryParseLength(lower, style.FontSize, rootFontSize, vw, vh, out var px))
+        else if (TryParseLengthOrCalc(lower, style.FontSize, rootFontSize, vw, vh, style.FontSize, out var px))
         {
             style.LineHeight = Math.Max(1f, px);
         }
@@ -1408,14 +1626,14 @@ public static class StyleResolver
         {
             return Math.Max(1f, parentFontSize * pct);
         }
-        if (TryParseLength(lower, parentFontSize, rootFontSize, vw, vh, out var px))
+        if (TryParseLengthOrCalc(lower, parentFontSize, rootFontSize, vw, vh, parentFontSize, out var px))
         {
             return Math.Max(1f, px);
         }
         return parentFontSize;
     }
 
-    private static void ApplyMarginShorthand(ComputedStyle style, string value, float rootFontSize, int vw, int vh)
+    private static void ApplyMarginShorthand(ComputedStyle style, string value, float rootFontSize, int vw, int vh, float containingWidth)
     {
         var tokens = SplitCssTokens(value);
         if (tokens.Count == 0) return;
@@ -1425,15 +1643,15 @@ public static class StyleResolver
         var b = tokens.Count >= 3 ? tokens[2] : t;
         var l = tokens.Count >= 4 ? tokens[3] : r;
 
-        style.MarginTop = t == "auto" ? 0 : TryParseLength(t, style.FontSize, rootFontSize, vw, vh, out var mt) ? mt : style.MarginTop;
+        style.MarginTop = t == "auto" ? 0 : TryParseLengthOrCalc(t, style.FontSize, rootFontSize, vw, vh, containingWidth, out var mt) ? mt : style.MarginTop;
         if (r == "auto") { style.MarginRight = 0; style.MarginRightAuto = true; }
-        else if (TryParseLength(r, style.FontSize, rootFontSize, vw, vh, out var mr)) { style.MarginRight = mr; style.MarginRightAuto = false; }
-        style.MarginBottom = b == "auto" ? 0 : TryParseLength(b, style.FontSize, rootFontSize, vw, vh, out var mb) ? mb : style.MarginBottom;
+        else if (TryParseLengthOrCalc(r, style.FontSize, rootFontSize, vw, vh, containingWidth, out var mr)) { style.MarginRight = mr; style.MarginRightAuto = false; }
+        style.MarginBottom = b == "auto" ? 0 : TryParseLengthOrCalc(b, style.FontSize, rootFontSize, vw, vh, containingWidth, out var mb) ? mb : style.MarginBottom;
         if (l == "auto") { style.MarginLeft = 0; style.MarginLeftAuto = true; }
-        else if (TryParseLength(l, style.FontSize, rootFontSize, vw, vh, out var ml)) { style.MarginLeft = ml; style.MarginLeftAuto = false; }
+        else if (TryParseLengthOrCalc(l, style.FontSize, rootFontSize, vw, vh, containingWidth, out var ml)) { style.MarginLeft = ml; style.MarginLeftAuto = false; }
     }
 
-    private static void ApplyPaddingShorthand(ComputedStyle style, string value, float rootFontSize, int vw, int vh)
+    private static void ApplyPaddingShorthand(ComputedStyle style, string value, float rootFontSize, int vw, int vh, float containingWidth)
     {
         var tokens = SplitCssTokens(value);
         if (tokens.Count == 0) return;
@@ -1443,10 +1661,10 @@ public static class StyleResolver
         var b = tokens.Count >= 3 ? tokens[2] : t;
         var l = tokens.Count >= 4 ? tokens[3] : r;
 
-        if (TryParseLength(t, style.FontSize, rootFontSize, vw, vh, out var pt)) style.PaddingTop = Math.Max(0, pt);
-        if (TryParseLength(r, style.FontSize, rootFontSize, vw, vh, out var pr)) style.PaddingRight = Math.Max(0, pr);
-        if (TryParseLength(b, style.FontSize, rootFontSize, vw, vh, out var pb)) style.PaddingBottom = Math.Max(0, pb);
-        if (TryParseLength(l, style.FontSize, rootFontSize, vw, vh, out var pl)) style.PaddingLeft = Math.Max(0, pl);
+        if (TryParseLengthOrCalc(t, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pt)) style.PaddingTop = Math.Max(0, pt);
+        if (TryParseLengthOrCalc(r, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pr)) style.PaddingRight = Math.Max(0, pr);
+        if (TryParseLengthOrCalc(b, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pb)) style.PaddingBottom = Math.Max(0, pb);
+        if (TryParseLengthOrCalc(l, style.FontSize, rootFontSize, vw, vh, containingWidth, out var pl)) style.PaddingLeft = Math.Max(0, pl);
     }
 
     private static void ApplyBorderShorthand(ComputedStyle style, string value, float rootFontSize, int vw, int vh,
@@ -1548,17 +1766,229 @@ public static class StyleResolver
         if (lower == "none")
         {
             style.BackgroundColor = RgbaColor.Transparent;
+            style.BackgroundGradient = null;
             return;
         }
         var tokens = SplitCssTokens(value);
         foreach (var token in tokens)
         {
-            if (RgbaColor.TryParse(token, out var col))
+            if (token.StartsWith("linear-gradient(", StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryParseLinearGradient(token, out var grad))
+                {
+                    style.BackgroundGradient = grad;
+                }
+            }
+            else if (RgbaColor.TryParse(token, out var col))
             {
                 style.BackgroundColor = col;
-                return;
             }
         }
+    }
+
+    private static void ApplyBoxShadow(ComputedStyle style, string value, float rootFontSize, int vw, int vh)
+    {
+        style.BoxShadows.Clear();
+        var trimmed = value.Trim();
+        if (string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        foreach (var part in SplitTopLevelCommas(trimmed))
+        {
+            var entry = part.Trim();
+            if (entry.Length == 0) continue;
+
+            var tokens = SplitCssTokens(entry);
+            var inset = false;
+            var color = style.Color;
+            var lengths = new List<float>(4);
+
+            foreach (var token in tokens)
+            {
+                var tl = token.ToLowerInvariant();
+                if (tl == "inset")
+                {
+                    inset = true;
+                }
+                else if (TryParseLengthOrCalc(tl, style.FontSize, rootFontSize, vw, vh, vw, out var len))
+                {
+                    lengths.Add(len);
+                }
+                else if (RgbaColor.TryParse(token, out var col))
+                {
+                    color = col;
+                }
+            }
+
+            if (lengths.Count >= 2)
+            {
+                var offsetX = lengths[0];
+                var offsetY = lengths[1];
+                var blur = lengths.Count >= 3 ? Math.Max(0f, lengths[2]) : 0f;
+                var spread = lengths.Count >= 4 ? lengths[3] : 0f;
+                style.BoxShadows.Add(new CssBoxShadow(offsetX, offsetY, blur, spread, color, inset));
+            }
+        }
+    }
+
+    private static bool TryParseLinearGradient(string value, out CssLinearGradient? gradient)
+    {
+        gradient = null;
+        var trimmed = value.Trim();
+        if (!trimmed.StartsWith("linear-gradient(", StringComparison.OrdinalIgnoreCase) || !trimmed.EndsWith(')'))
+        {
+            return false;
+        }
+
+        var inner = trimmed[16..^1].Trim();
+        var parts = SplitTopLevelCommas(inner);
+        if (parts.Count < 2)
+        {
+            return false;
+        }
+
+        var angleDeg = 180f; // default: to bottom
+        var startIndex = 0;
+        var first = parts[0].Trim().ToLowerInvariant();
+
+        if (first.StartsWith("to ", StringComparison.Ordinal))
+        {
+            var dir = first[3..].Trim();
+            angleDeg = dir switch
+            {
+                "top" => 0f,
+                "right" => 90f,
+                "bottom" => 180f,
+                "left" => 270f,
+                "top right" or "right top" => 45f,
+                "bottom right" or "right bottom" => 135f,
+                "bottom left" or "left bottom" => 225f,
+                "top left" or "left top" => 315f,
+                _ => 180f
+            };
+            startIndex = 1;
+        }
+        else if (TryParseGradientAngle(first, out var parsedAngle))
+        {
+            angleDeg = parsedAngle;
+            startIndex = 1;
+        }
+
+        var rawStops = new List<(RgbaColor Color, float? Pos)>();
+        for (var i = startIndex; i < parts.Count; i++)
+        {
+            var stopTokens = SplitCssTokens(parts[i].Trim());
+            if (stopTokens.Count == 0) continue;
+            if (!RgbaColor.TryParse(stopTokens[0], out var stopColor))
+            {
+                continue;
+            }
+            float? pos = null;
+            if (stopTokens.Count >= 2 && TryParsePercent(stopTokens[1], out var pct))
+            {
+                pos = Math.Clamp(pct, 0f, 1f);
+            }
+            rawStops.Add((stopColor, pos));
+        }
+
+        if (rawStops.Count < 2)
+        {
+            return false;
+        }
+
+        // Fill in implicit first/last stop positions and interpolate any missing middle stops
+        var resolved = new (RgbaColor Color, float Stop)[rawStops.Count];
+        for (var i = 0; i < rawStops.Count; i++)
+        {
+            var p = rawStops[i].Pos;
+            if (i == 0 && !p.HasValue) p = 0f;
+            else if (i == rawStops.Count - 1 && !p.HasValue) p = 1f;
+            resolved[i] = (rawStops[i].Color, p ?? -1f);
+        }
+
+        var lastDefined = 0;
+        for (var i = 1; i < resolved.Length; i++)
+        {
+            if (resolved[i].Stop >= 0f)
+            {
+                var gap = i - lastDefined;
+                if (gap > 1)
+                {
+                    var startPos = resolved[lastDefined].Stop;
+                    var endPos = resolved[i].Stop;
+                    for (var j = 1; j < gap; j++)
+                    {
+                        resolved[lastDefined + j].Stop = startPos + (endPos - startPos) * j / gap;
+                    }
+                }
+                lastDefined = i;
+            }
+        }
+
+        gradient = new CssLinearGradient(angleDeg, resolved);
+        return true;
+    }
+
+    private static bool TryParseGradientAngle(string token, out float deg)
+    {
+        deg = 180f;
+        if (token.EndsWith("deg", StringComparison.Ordinal))
+        {
+            return float.TryParse(token[..^3], NumberStyles.Float, CultureInfo.InvariantCulture, out deg);
+        }
+        if (token.EndsWith("rad", StringComparison.Ordinal))
+        {
+            if (float.TryParse(token[..^3], NumberStyles.Float, CultureInfo.InvariantCulture, out var rad))
+            {
+                deg = rad * (180f / MathF.PI);
+                return true;
+            }
+            return false;
+        }
+        if (token.EndsWith("turn", StringComparison.Ordinal))
+        {
+            if (float.TryParse(token[..^4], NumberStyles.Float, CultureInfo.InvariantCulture, out var turn))
+            {
+                deg = turn * 360f;
+                return true;
+            }
+            return false;
+        }
+        if (token.EndsWith("grad", StringComparison.Ordinal))
+        {
+            if (float.TryParse(token[..^4], NumberStyles.Float, CultureInfo.InvariantCulture, out var grad))
+            {
+                deg = grad * 0.9f;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static List<string> SplitTopLevelCommas(string input)
+    {
+        var result = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < input.Length; i++)
+        {
+            var ch = input[i];
+            if (ch == '(') depth++;
+            else if (ch == ')') depth = Math.Max(0, depth - 1);
+            else if (ch == ',' && depth == 0)
+            {
+                result.Add(input[start..i]);
+                start = i + 1;
+            }
+        }
+        if (start <= input.Length)
+        {
+            result.Add(input[start..]);
+        }
+        return result;
     }
 
     private static void ApplyFontShorthand(ComputedStyle style, string value, float parentFontSize, float rootFontSize, int vw, int vh)
@@ -1670,6 +2100,205 @@ public static class StyleResolver
             return true;
         }
         return false;
+    }
+
+    public static bool TryEvaluateCalc(string expression, float fontSize, float rootFontSize, int vw, int vh, float percentBase, out float px)
+    {
+        px = 0;
+        if (string.IsNullOrWhiteSpace(expression))
+        {
+            return false;
+        }
+        var expr = expression.Trim().ToLowerInvariant();
+        if (expr.StartsWith("calc(", StringComparison.Ordinal) && expr.EndsWith(')'))
+        {
+            expr = expr[5..^1];
+        }
+        var parser = new CalcParser(expr, fontSize, rootFontSize, vw, vh, percentBase);
+        if (!parser.TryParseExpression(out var value))
+        {
+            return false;
+        }
+        parser.SkipWhitespace();
+        if (!parser.AtEnd || float.IsNaN(value) || float.IsInfinity(value))
+        {
+            return false;
+        }
+        px = value;
+        return true;
+    }
+
+    internal static bool TryParseLengthOrCalc(string token, float fontSize, float rootFontSize, int vw, int vh, float percentBase, out float px)
+    {
+        if (token.StartsWith("calc(", StringComparison.Ordinal) && token.EndsWith(')'))
+        {
+            return TryEvaluateCalc(token, fontSize, rootFontSize, vw, vh, percentBase, out px);
+        }
+        return TryParseLength(token, fontSize, rootFontSize, vw, vh, out px);
+    }
+
+    private struct CalcParser
+    {
+        private readonly string _input;
+        private readonly float _fontSize;
+        private readonly float _rootFontSize;
+        private readonly int _vw;
+        private readonly int _vh;
+        private readonly float _percentBase;
+        private int _pos;
+
+        public CalcParser(string input, float fontSize, float rootFontSize, int vw, int vh, float percentBase)
+        {
+            _input = input;
+            _fontSize = fontSize;
+            _rootFontSize = rootFontSize;
+            _vw = vw;
+            _vh = vh;
+            _percentBase = percentBase;
+            _pos = 0;
+        }
+
+        public readonly bool AtEnd => _pos >= _input.Length;
+
+        public void SkipWhitespace()
+        {
+            while (_pos < _input.Length && char.IsWhiteSpace(_input[_pos]))
+            {
+                _pos++;
+            }
+        }
+
+        public bool TryParseExpression(out float result)
+        {
+            if (!TryParseTerm(out result))
+            {
+                return false;
+            }
+            while (true)
+            {
+                SkipWhitespace();
+                if (_pos >= _input.Length) break;
+                var op = _input[_pos];
+                if (op is not ('+' or '-')) break;
+                _pos++;
+                if (!TryParseTerm(out var right)) return false;
+                result = op == '+' ? result + right : result - right;
+            }
+            return true;
+        }
+
+        private bool TryParseTerm(out float result)
+        {
+            if (!TryParseFactor(out result))
+            {
+                return false;
+            }
+            while (true)
+            {
+                SkipWhitespace();
+                if (_pos >= _input.Length) break;
+                var op = _input[_pos];
+                if (op is not ('*' or '/')) break;
+                _pos++;
+                if (!TryParseFactor(out var right)) return false;
+                if (op == '*')
+                {
+                    result *= right;
+                }
+                else
+                {
+                    if (MathF.Abs(right) < 1e-6f) return false;
+                    result /= right;
+                }
+            }
+            return true;
+        }
+
+        private bool TryParseFactor(out float result)
+        {
+            result = 0;
+            SkipWhitespace();
+            if (_pos >= _input.Length) return false;
+
+            var sign = 1f;
+            while (_pos < _input.Length && _input[_pos] is '+' or '-')
+            {
+                if (_input[_pos] == '-') sign = -sign;
+                _pos++;
+                SkipWhitespace();
+            }
+
+            if (_pos >= _input.Length) return false;
+
+            if (_input[_pos] == '(')
+            {
+                _pos++;
+                if (!TryParseExpression(out var inner)) return false;
+                SkipWhitespace();
+                if (_pos >= _input.Length || _input[_pos] != ')') return false;
+                _pos++;
+                result = sign * inner;
+                return true;
+            }
+
+            if (_pos + 5 <= _input.Length && string.Compare(_input, _pos, "calc(", 0, 5, StringComparison.Ordinal) == 0)
+            {
+                _pos += 5;
+                if (!TryParseExpression(out var inner)) return false;
+                SkipWhitespace();
+                if (_pos >= _input.Length || _input[_pos] != ')') return false;
+                _pos++;
+                result = sign * inner;
+                return true;
+            }
+
+            var numStart = _pos;
+            var hasDigit = false;
+            var hasDot = false;
+            while (_pos < _input.Length)
+            {
+                var ch = _input[_pos];
+                if (char.IsAsciiDigit(ch)) { hasDigit = true; _pos++; }
+                else if (ch == '.' && !hasDot) { hasDot = true; _pos++; }
+                else break;
+            }
+            if (!hasDigit) return false;
+
+            if (!float.TryParse(_input.AsSpan(numStart, _pos - numStart), NumberStyles.Float, CultureInfo.InvariantCulture, out var num))
+            {
+                return false;
+            }
+
+            var unitStart = _pos;
+            while (_pos < _input.Length && (char.IsAsciiLetter(_input[_pos]) || _input[_pos] == '%'))
+            {
+                _pos++;
+            }
+            var unit = _input[unitStart.._pos];
+
+            float scaled;
+            switch (unit)
+            {
+                case "":
+                case "px": scaled = num; break;
+                case "%": scaled = (num / 100f) * _percentBase; break;
+                case "em": scaled = num * _fontSize; break;
+                case "rem": scaled = num * _rootFontSize; break;
+                case "vw": scaled = (num / 100f) * _vw; break;
+                case "vh": scaled = (num / 100f) * _vh; break;
+                case "vmin": scaled = (num / 100f) * Math.Min(_vw, _vh); break;
+                case "vmax": scaled = (num / 100f) * Math.Max(_vw, _vh); break;
+                case "pt": scaled = num * (96f / 72f); break;
+                case "pc": scaled = num * 16f; break;
+                case "in": scaled = num * 96f; break;
+                case "cm": scaled = num * (96f / 2.54f); break;
+                case "mm": scaled = num * (96f / 25.4f); break;
+                default: return false;
+            }
+
+            result = sign * scaled;
+            return true;
+        }
     }
 
     internal static bool TryParseLength(string token, float fontSize, float rootFontSize, int vw, int vh, out float px)

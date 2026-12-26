@@ -19,26 +19,168 @@ public static class MarkdownConverter
         "header", "hgroup", "hr", "li", "main", "nav", "ol", "p", "pre", "section", "table", "ul",
     ];
 
-    public static string Convert(DomDocument document, string? baseUrl = null)
+    private static readonly HashSet<string> BoilerplateTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "nav", "header", "footer", "aside", "dialog",
+    };
+
+    private static readonly HashSet<string> BoilerplateRoles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "navigation", "banner", "contentinfo", "complementary", "dialog", "alertdialog",
+    };
+
+    private static readonly string[] BoilerplateHints =
+    [
+        "cookie", "consent", "gdpr", "newsletter", "sidebar", "navbar", "masthead",
+        "breadcrumb", "social-share", "modal", "popup", "advert", "banner", "menu",
+    ];
+
+    public static string Convert(DomDocument document, string? baseUrl = null, bool mainContentOnly = false)
     {
         ArgumentNullException.ThrowIfNull(document);
         var effectiveBase = string.IsNullOrWhiteSpace(baseUrl) ? document.Url : baseUrl;
-        var root = (DomNode?)document.Body ?? (DomNode?)document.DocumentElement ?? document;
+        var root = mainContentOnly
+            ? SelectMainContentRoot(document)
+            : (DomNode?)document.Body ?? (DomNode?)document.DocumentElement ?? document;
 
-        var ctx = new ConversionContext(effectiveBase);
+        var ctx = new ConversionContext(effectiveBase, mainContentOnly);
         var sb = new StringBuilder();
         RenderBlocks(root, sb, ctx, listDepth: 0, blockquoteDepth: 0);
         return NormalizeOutput(sb.ToString());
     }
 
-    private sealed class ConversionContext(string? baseUrl)
+    private sealed class ConversionContext(string? baseUrl, bool mainContentOnly)
     {
         public string? BaseUrl { get; } = baseUrl;
+        public bool MainContentOnly { get; } = mainContentOnly;
 
         public string Resolve(string? url) =>
             string.IsNullOrWhiteSpace(url)
                 ? string.Empty
                 : BrowserNetworkClient.ResolveUrl(BaseUrl, url);
+    }
+
+    private static DomNode SelectMainContentRoot(DomDocument document)
+    {
+        var main = document.QuerySelector("main") ?? document.QuerySelector("[role=\"main\"]");
+        if (main is not null && !string.IsNullOrWhiteSpace(main.TextContent))
+        {
+            return main;
+        }
+
+        var articles = document.QuerySelectorAll("article");
+        DomElement? bestArticle = null;
+        var bestArticleLen = 0;
+        foreach (var article in articles)
+        {
+            var len = article.TextContent.Trim().Length;
+            if (len > bestArticleLen)
+            {
+                bestArticleLen = len;
+                bestArticle = article;
+            }
+        }
+        if (bestArticle is not null && bestArticleLen > 0)
+        {
+            return bestArticle;
+        }
+
+        var body = document.Body;
+        if (body is null)
+        {
+            return (DomNode?)document.DocumentElement ?? document;
+        }
+
+        DomElement? bestBlock = null;
+        double bestScore = 0;
+        foreach (var candidate in body.DescendantElements())
+        {
+            if (candidate.TagName is not ("div" or "section"))
+            {
+                continue;
+            }
+            if (IsBoilerplateElement(candidate))
+            {
+                continue;
+            }
+
+            var textLen = MeasureNonBoilerplateTextLength(candidate);
+            if (textLen < 40)
+            {
+                continue;
+            }
+
+            var linkTextLen = 0;
+            foreach (var link in candidate.QuerySelectorAll("a"))
+            {
+                linkTextLen += link.TextContent.Trim().Length;
+            }
+
+            var linkDensity = Math.Min(1.0, (double)linkTextLen / Math.Max(1, textLen));
+            var score = textLen * (1.0 - linkDensity * 0.7);
+            if (candidate.TagName == "section")
+            {
+                score *= 1.1;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestBlock = candidate;
+            }
+        }
+
+        return (DomNode?)bestBlock ?? body;
+    }
+
+    private static int MeasureNonBoilerplateTextLength(DomElement el)
+    {
+        var total = 0;
+        foreach (var child in el.ChildNodes)
+        {
+            if (child is DomText t)
+            {
+                total += t.Data.Trim().Length;
+            }
+            else if (child is DomElement childEl && !ShouldSkipElement(childEl) && !IsBoilerplateElement(childEl))
+            {
+                total += MeasureNonBoilerplateTextLength(childEl);
+            }
+        }
+        return total;
+    }
+
+    private static bool IsBoilerplateElement(DomElement el)
+    {
+        if (el.TagName is "html" or "body" or "main" or "article")
+        {
+            return false;
+        }
+
+        if (BoilerplateTags.Contains(el.TagName))
+        {
+            return true;
+        }
+
+        var role = el.GetAttribute("role");
+        if (!string.IsNullOrWhiteSpace(role) && BoilerplateRoles.Contains(role.Trim()))
+        {
+            return true;
+        }
+
+        var marker = $"{el.Id} {el.ClassName}".ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(marker))
+        {
+            foreach (var hint in BoilerplateHints)
+            {
+                if (marker.Contains(hint, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static void RenderBlocks(
@@ -68,7 +210,7 @@ public static class MarkdownConverter
                 continue;
             }
 
-            if (child is not DomElement el || ShouldSkipElement(el))
+            if (child is not DomElement el || ShouldSkipElement(el) || (ctx.MainContentOnly && IsBoilerplateElement(el)))
             {
                 continue;
             }
@@ -285,7 +427,7 @@ public static class MarkdownConverter
 
         foreach (var child in listEl.ElementChildren)
         {
-            if (child.TagName != "li" || ShouldSkipElement(child))
+            if (child.TagName != "li" || ShouldSkipElement(child) || (ctx.MainContentOnly && IsBoilerplateElement(child)))
             {
                 continue;
             }
@@ -301,7 +443,7 @@ public static class MarkdownConverter
             {
                 if (liChild is DomElement subEl)
                 {
-                    if (ShouldSkipElement(subEl))
+                    if (ShouldSkipElement(subEl) || (ctx.MainContentOnly && IsBoilerplateElement(subEl)))
                     {
                         continue;
                     }
@@ -548,7 +690,7 @@ public static class MarkdownConverter
             return;
         }
 
-        if (node is not DomElement el || ShouldSkipElement(el))
+        if (node is not DomElement el || ShouldSkipElement(el) || (ctx.MainContentOnly && IsBoilerplateElement(el)))
         {
             return;
         }

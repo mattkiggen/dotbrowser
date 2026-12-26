@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using DotBrowser.Core.Css;
@@ -13,6 +14,7 @@ namespace DotBrowser.Core.Browser;
 public sealed class BrowserPage
 {
     private const int MaxPendingNavigations = 10;
+    private const int MaxIframeDepth = 3;
 
     private readonly List<HistoryEntry> _history = [];
     private int _historyIndex = -1;
@@ -21,6 +23,7 @@ public sealed class BrowserPage
     private readonly List<NetworkLogEntry> _networkLogs = [];
     private readonly List<string> _initScripts = [];
     private readonly List<CssStylesheet> _stylesheets = [];
+    private readonly Dictionary<DomElement, RasterImage> _images = [];
 
     private JsRuntime? _jsRuntime;
     private JsHostCallbacks? _jsCallbacks;
@@ -30,6 +33,8 @@ public sealed class BrowserPage
     private string? _pendingNavigationUrl;
     private bool _pendingReload;
     private int _pendingHistoryDelta;
+    private int _inFlightRequests;
+    private long _lastNetworkActivityTicks = Stopwatch.GetTimestamp();
 
     private sealed record HistoryEntry(string Url, string? InlineHtml);
 
@@ -40,12 +45,15 @@ public sealed class BrowserPage
     public int StatusCode { get; private set; } = 200;
     public int ViewportWidth { get; private set; }
     public int ViewportHeight { get; private set; }
+    public float ScrollX { get; private set; }
+    public float ScrollY { get; private set; }
     public bool JavaScriptEnabled { get; set; }
     public DomDocument Document { get; private set; }
 
     public IReadOnlyList<JsConsoleEntry> ConsoleLogs => _consoleLogs;
     public IReadOnlyList<NetworkLogEntry> NetworkLogs => _networkLogs;
     public IReadOnlyList<CssStylesheet> Stylesheets => _stylesheets;
+    public IReadOnlyDictionary<DomElement, RasterImage> Images => _images;
     public bool CanGoBack => _historyIndex > 0;
     public bool CanGoForward => _historyIndex >= 0 && _historyIndex < _history.Count - 1;
 
@@ -56,7 +64,7 @@ public sealed class BrowserPage
         ViewportWidth = Math.Max(1, context.Options.ViewportWidth);
         ViewportHeight = Math.Max(1, context.Options.ViewportHeight);
         JavaScriptEnabled = context.Options.JavaScriptEnabled;
-        Document = HtmlParser.Parse("<!DOCTYPE html><html><head></head><body></body></html>", "about:blank");
+        Document = HtmlParser.Parse("<!DOCTYPE html><html><head></head><body></body></html>", "about:blank", context.Options.MaxDomNodes);
     }
 
     public async Task NavigateAsync(string url, CancellationToken cancellationToken = default)
@@ -326,6 +334,108 @@ public sealed class BrowserPage
         await ProcessPendingNavigationAsync(redirectDepth: 0, cancellationToken).ConfigureAwait(false);
     }
 
+    public Task<bool> HoverAsync(string target, CancellationToken cancellationToken = default)
+    {
+        var element = ResolveTarget(target);
+        if (element is null)
+        {
+            return Task.FromResult(false);
+        }
+
+        DispatchEventIfEnabled(element, "pointerover", bubbles: true, cancelable: true);
+        DispatchEventIfEnabled(element, "pointerenter", bubbles: false, cancelable: false);
+        DispatchEventIfEnabled(element, "mouseover", bubbles: true, cancelable: true);
+        DispatchEventIfEnabled(element, "mouseenter", bubbles: false, cancelable: false);
+        DispatchEventIfEnabled(element, "mousemove", bubbles: true, cancelable: true);
+        DrainJsAndInvalidate();
+        return Task.FromResult(true);
+    }
+
+    public Task ScrollAsync(float deltaX, float deltaY, string? target = null, CancellationToken cancellationToken = default)
+    {
+        ScrollX = Math.Max(0, ScrollX + deltaX);
+        ScrollY = Math.Max(0, ScrollY + deltaY);
+
+        var el = !string.IsNullOrWhiteSpace(target)
+            ? ResolveTarget(target)
+            : (DomNode?)Document;
+
+        if (el is not null)
+        {
+            DispatchEventIfEnabled(el, "scroll", bubbles: el is DomDocument, cancelable: false);
+        }
+
+        DrainJsAndInvalidate();
+        return Task.CompletedTask;
+    }
+
+    public async Task<DomElement?> WaitForSelectorAsync(string selector, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(Math.Max(0, timeout.TotalSeconds) * Stopwatch.Frequency);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var match = CssSelector.QuerySelector(Document, selector);
+            if (match is not null)
+            {
+                return match;
+            }
+
+            if (Stopwatch.GetTimestamp() >= deadline)
+            {
+                return null;
+            }
+
+            DrainJsAndInvalidate();
+            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<bool> WaitForTextAsync(string text, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(Math.Max(0, timeout.TotalSeconds) * Stopwatch.Frequency);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (GetText().Contains(text, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (Stopwatch.GetTimestamp() >= deadline)
+            {
+                return false;
+            }
+
+            DrainJsAndInvalidate();
+            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<bool> WaitForNetworkIdleAsync(TimeSpan idleWindow, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(Math.Max(0, timeout.TotalSeconds) * Stopwatch.Frequency);
+        var idleTicks = (long)(Math.Max(0, idleWindow.TotalSeconds) * Stopwatch.Frequency);
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var now = Stopwatch.GetTimestamp();
+            var lastActivity = Volatile.Read(ref _lastNetworkActivityTicks);
+            if (Volatile.Read(ref _inFlightRequests) == 0 && (now - lastActivity) >= idleTicks)
+            {
+                return true;
+            }
+
+            if (now >= deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     public LayoutTree RenderLayout()
     {
         if (_cachedLayout is not null)
@@ -341,17 +451,17 @@ public sealed class BrowserPage
     public byte[] ScreenshotPng(bool fullPage = false, LayoutRect? clip = null)
     {
         var layout = RenderLayout();
-        var image = SoftwareRasterizer.Render(layout, ViewportWidth, ViewportHeight, fullPage, clip);
+        var image = SoftwareRasterizer.Render(layout, ViewportWidth, ViewportHeight, fullPage, clip, _images);
         return PngEncoder.Encode(image.RgbaPixels, image.Width, image.Height);
     }
 
     public byte[] PrintPdf()
     {
         var layout = RenderLayout();
-        return PdfWriter.RenderPdf(layout, ViewportWidth, ViewportHeight);
+        return PdfWriter.RenderPdf(layout, ViewportWidth, ViewportHeight, _images);
     }
 
-    public string ToMarkdown() => MarkdownConverter.Convert(Document, Url);
+    public string ToMarkdown(bool mainContentOnly = false) => MarkdownConverter.Convert(Document, Url, mainContentOnly);
 
     public string GetHtml() => HtmlSerializer.SerializeOuterHtml(Document);
 
@@ -384,6 +494,15 @@ public sealed class BrowserPage
         return snapshot;
     }
 
+    public string GetAccessibilitySnapshotDiff(bool interactiveOnly = false)
+    {
+        var styles = EnsureStyles();
+        var previous = _lastSnapshot;
+        var current = AccessibilityTree.Capture(Document, styles, interactiveOnly);
+        _lastSnapshot = current;
+        return AccessibilityTree.Diff(previous, current);
+    }
+
     public string Extract(string specJson) => StructuredExtractor.ExtractJson(Document, specJson, Url);
 
     private async Task LoadHistoryEntryAsync(HistoryEntry entry, CancellationToken cancellationToken)
@@ -408,7 +527,7 @@ public sealed class BrowserPage
         int redirectDepth,
         CancellationToken cancellationToken)
     {
-        var response = await FetchTrackedAsync(url, "GET", cancellationToken: cancellationToken)
+        var response = await FetchTrackedAsync(url, "GET", resourceType: "document", cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
         await LoadNetworkResponseAsync(response, addToHistory, redirectDepth, cancellationToken)
@@ -452,16 +571,20 @@ public sealed class BrowserPage
         int redirectDepth,
         CancellationToken cancellationToken)
     {
-        Document = HtmlParser.Parse(html, baseUrl);
+        Document = HtmlParser.Parse(html, baseUrl, Context.Options.MaxDomNodes);
         _stylesheets.Clear();
+        _images.Clear();
         _consoleLogs.Clear();
         _lastSnapshot = null;
         _pendingNavigationUrl = null;
         _pendingReload = false;
         _pendingHistoryDelta = 0;
+        ScrollX = 0;
+        ScrollY = 0;
         InvalidateLayout();
 
         await LoadStylesheetsAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
+        await LoadIframesAsync(Document, baseUrl, depth: 0, loadExternalResources, cancellationToken).ConfigureAwait(false);
 
         if (JavaScriptEnabled)
         {
@@ -481,6 +604,8 @@ public sealed class BrowserPage
             _jsRuntime = null;
             _jsCallbacks = null;
         }
+
+        await LoadImagesAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task LoadStylesheetsAsync(bool loadExternalResources, CancellationToken cancellationToken)
@@ -495,7 +620,7 @@ public sealed class BrowserPage
             }
         }
 
-        if (!loadExternalResources)
+        if (!loadExternalResources || Context.Network.IsResourceTypeBlocked("stylesheet"))
         {
             return;
         }
@@ -519,7 +644,7 @@ public sealed class BrowserPage
             var resolved = BrowserNetworkClient.ResolveUrl(Url, href);
             try
             {
-                var cssResp = await FetchTrackedAsync(resolved, "GET", cancellationToken: cancellationToken)
+                var cssResp = await FetchTrackedAsync(resolved, "GET", resourceType: "stylesheet", cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
                 if (cssResp.IsSuccessStatusCode)
                 {
@@ -530,9 +655,111 @@ public sealed class BrowserPage
                     }
                 }
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException)
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
             {
                 _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+            }
+        }
+    }
+
+    private async Task LoadImagesAsync(bool loadExternalResources, CancellationToken cancellationToken)
+    {
+        if (Context.Network.IsResourceTypeBlocked("image"))
+        {
+            return;
+        }
+
+        var imgEls = CssSelector.QuerySelectorAll(Document, "img[src]");
+        foreach (var imgEl in imgEls)
+        {
+            var src = imgEl.GetAttribute("src");
+            if (string.IsNullOrWhiteSpace(src))
+            {
+                continue;
+            }
+
+            if (!loadExternalResources && !src.TrimStart().StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var resolved = BrowserNetworkClient.ResolveUrl(Url, src);
+            try
+            {
+                var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "image", cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode && resp.Body.Length > 0)
+                {
+                    var decoded = ImageDecoder.Decode(resp.Body, resp.ContentType);
+                    if (decoded is not null)
+                    {
+                        _images[imgEl] = decoded;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
+            {
+                _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load image {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+            }
+        }
+    }
+
+    private async Task LoadIframesAsync(
+        DomDocument ownerDoc,
+        string baseUrl,
+        int depth,
+        bool loadExternalResources,
+        CancellationToken cancellationToken)
+    {
+        if (depth >= MaxIframeDepth)
+        {
+            return;
+        }
+
+        var iframes = CssSelector.QuerySelectorAll(ownerDoc, "iframe");
+        foreach (var iframe in iframes)
+        {
+            var srcdoc = iframe.GetAttribute("srcdoc");
+            if (srcdoc is not null)
+            {
+                var childDoc = HtmlParser.Parse(srcdoc, baseUrl, Context.Options.MaxDomNodes);
+                iframe.ContentDocument = childDoc;
+                await LoadIframesAsync(childDoc, baseUrl, depth + 1, loadExternalResources, cancellationToken)
+                    .ConfigureAwait(false);
+                continue;
+            }
+
+            var src = iframe.GetAttribute("src");
+            if (string.IsNullOrWhiteSpace(src) || src.StartsWith("about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                iframe.ContentDocument = HtmlParser.Parse("<!DOCTYPE html><html><head></head><body></body></html>", "about:blank", Context.Options.MaxDomNodes);
+                continue;
+            }
+
+            if (!loadExternalResources)
+            {
+                continue;
+            }
+
+            var resolved = BrowserNetworkClient.ResolveUrl(baseUrl, src);
+            try
+            {
+                var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "document", cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var childHtml = (resp.IsPlainText || resp.IsJson)
+                        ? $"<!DOCTYPE html><html><body><pre>{WebUtility.HtmlEncode(resp.GetBodyAsString())}</pre></body></html>"
+                        : resp.GetBodyAsString();
+                    var childDoc = HtmlParser.Parse(childHtml, resp.Url, Context.Options.MaxDomNodes);
+                    iframe.ContentDocument = childDoc;
+                    await LoadIframesAsync(childDoc, resp.Url, depth + 1, loadExternalResources: true, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
+            {
+                _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load iframe {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
             }
         }
     }
@@ -564,8 +791,19 @@ public sealed class BrowserPage
                 }
 
                 var beforeCount = Context.Network.Logs.Count;
-                var resp = Context.Network.FetchSync(resolved, method, headers, bodyBytes, contentType);
-                CaptureNewNetworkLogs(beforeCount);
+                Interlocked.Increment(ref _inFlightRequests);
+                Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
+                NetworkResponse resp;
+                try
+                {
+                    resp = Context.Network.FetchSync(resolved, method, headers, bodyBytes, contentType, resourceType: "fetch");
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _inFlightRequests);
+                    Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
+                    CaptureNewNetworkLogs(beforeCount);
+                }
 
                 var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (k, v) in resp.Headers)
@@ -604,6 +842,12 @@ public sealed class BrowserPage
             },
             OnAlert = message => _consoleLogs.Add(new JsConsoleEntry("info", $"[alert] {message}", DateTimeOffset.UtcNow)),
             OnDomMutated = InvalidateLayout,
+            GetStorageBucket = (origin, isSession) => Context.GetStorageBucket(origin, isSession),
+            GetComputedStyleProperty = (el, propName) =>
+            {
+                var styles = EnsureStyles();
+                return styles.TryGetValue(el, out var style) ? style.GetCssPropertyValue(propName) : string.Empty;
+            },
         };
 
         DomBindings.Attach(_jsRuntime, Document, _jsCallbacks);
@@ -648,7 +892,7 @@ public sealed class BrowserPage
             var src = scriptEl.GetAttribute("src");
             if (!string.IsNullOrWhiteSpace(src))
             {
-                if (!loadExternalResources)
+                if (!loadExternalResources || Context.Network.IsResourceTypeBlocked("script"))
                 {
                     continue;
                 }
@@ -656,7 +900,7 @@ public sealed class BrowserPage
                 var resolved = BrowserNetworkClient.ResolveUrl(Url, src);
                 try
                 {
-                    var resp = await FetchTrackedAsync(resolved, "GET", cancellationToken: cancellationToken)
+                    var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "script", cancellationToken: cancellationToken)
                         .ConfigureAwait(false);
                     if (resp.IsSuccessStatusCode)
                     {
@@ -667,7 +911,7 @@ public sealed class BrowserPage
                         _consoleLogs.Add(new JsConsoleEntry("warn", $"Script {resolved} returned HTTP {resp.StatusCode}", DateTimeOffset.UtcNow));
                     }
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException)
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
                 {
                     _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load script {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
                 }
@@ -873,6 +1117,7 @@ public sealed class BrowserPage
                     "POST",
                     body: bodyBytes,
                     contentType: "application/x-www-form-urlencoded",
+                    resourceType: "document",
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             await LoadNetworkResponseAsync(response, addToHistory: true, redirectDepth: 0, cancellationToken)
@@ -1082,16 +1327,21 @@ public sealed class BrowserPage
         IReadOnlyDictionary<string, string>? headers = null,
         byte[]? body = null,
         string? contentType = null,
+        string resourceType = "other",
         CancellationToken cancellationToken = default)
     {
         var beforeCount = Context.Network.Logs.Count;
+        Interlocked.Increment(ref _inFlightRequests);
+        Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
         try
         {
-            return await Context.Network.FetchAsync(url, method, headers, body, contentType, cancellationToken)
+            return await Context.Network.FetchAsync(url, method, headers, body, contentType, cancellationToken, resourceType)
                 .ConfigureAwait(false);
         }
         finally
         {
+            Interlocked.Decrement(ref _inFlightRequests);
+            Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
             CaptureNewNetworkLogs(beforeCount);
         }
     }

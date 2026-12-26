@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DotBrowser.Core.Browser;
@@ -16,14 +17,23 @@ public sealed class CdpServer : IAsyncDisposable
     private readonly BrowserContext _context;
     private readonly bool _ownsContext;
     private readonly string _browserId = Guid.NewGuid().ToString("N");
+    private readonly ConcurrentDictionary<string, BrowserContext> _contexts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _pageToContext = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CdpClientConnection> _connections = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, FetchInterceptorRegistration> _fetchRegistrations = new(StringComparer.Ordinal);
     private readonly RawHttpServer _httpServer;
+    private long _nextFetchRequestId;
 
     public CdpServer(string host = "127.0.0.1", int port = 9222, BrowserContext? context = null)
     {
         Host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
         _context = context ?? new BrowserContext();
         _ownsContext = context is null;
+        _contexts[_context.Id] = _context;
+        foreach (var p in _context.Pages)
+        {
+            _pageToContext[p.Id] = _context.Id;
+        }
         _httpServer = new RawHttpServer(Host, port, HandleHttpRequestAsync);
     }
 
@@ -38,7 +48,8 @@ public sealed class CdpServer : IAsyncDisposable
         _ = ct;
         if (_context.Pages.Count == 0)
         {
-            _context.NewPage();
+            var p = _context.NewPage();
+            _pageToContext[p.Id] = _context.Id;
         }
         _httpServer.Start();
         return Task.CompletedTask;
@@ -51,20 +62,97 @@ public sealed class CdpServer : IAsyncDisposable
             try { await kv.Value.DisposeAsync().ConfigureAwait(false); } catch { }
         }
         _connections.Clear();
+        _fetchRegistrations.Clear();
         await _httpServer.StopAsync().ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync().ConfigureAwait(false);
-        if (_ownsContext)
+        foreach (var kv in _contexts)
         {
-            _context.Dispose();
+            if (kv.Key == _context.Id && !_ownsContext) continue;
+            try { kv.Value.Dispose(); } catch { }
         }
+        _contexts.Clear();
+        _pageToContext.Clear();
     }
 
     private static string FormatHostForUrl(string host) =>
         host.Contains(':') && !host.StartsWith('[') ? $"[{host}]" : host;
+
+    private BrowserContext CreateIsolatedContext()
+    {
+        var opts = new BrowserOptions
+        {
+            ViewportWidth = _context.Options.ViewportWidth,
+            ViewportHeight = _context.Options.ViewportHeight,
+            JavaScriptEnabled = _context.Options.JavaScriptEnabled,
+            UserAgent = _context.Options.UserAgent,
+            Timeout = _context.Options.Timeout,
+            AllowFileUrls = _context.Options.AllowFileUrls,
+            BlockPrivateIps = _context.Options.BlockPrivateIps,
+            MaxResponseBytes = _context.Options.MaxResponseBytes,
+            MaxDomNodes = _context.Options.MaxDomNodes,
+            ProxyUrl = _context.Options.ProxyUrl,
+            ExtraHeaders = new Dictionary<string, string>(_context.Options.ExtraHeaders, StringComparer.OrdinalIgnoreCase),
+            BlockedResourceTypes = new HashSet<string>(_context.Options.BlockedResourceTypes, StringComparer.OrdinalIgnoreCase)
+        };
+        var ctx = new BrowserContext(opts);
+        _contexts[ctx.Id] = ctx;
+        return ctx;
+    }
+
+    private (BrowserContext Context, BrowserPage Page)? FindPage(string? pageId)
+    {
+        if (string.IsNullOrEmpty(pageId)) return null;
+        if (_pageToContext.TryGetValue(pageId, out var ctxId) &&
+            _contexts.TryGetValue(ctxId, out var knownCtx))
+        {
+            var p = knownCtx.GetPage(pageId);
+            if (p is not null) return (knownCtx, p);
+        }
+
+        foreach (var kv in _contexts)
+        {
+            var p = kv.Value.GetPage(pageId);
+            if (p is not null)
+            {
+                _pageToContext[pageId] = kv.Key;
+                return (kv.Value, p);
+            }
+        }
+        return null;
+    }
+
+    private List<(BrowserContext Context, BrowserPage Page)> GetAllPages()
+    {
+        var result = new List<(BrowserContext, BrowserPage)>();
+        foreach (var kv in _contexts)
+        {
+            foreach (var p in kv.Value.Pages)
+            {
+                _pageToContext[p.Id] = kv.Key;
+                result.Add((kv.Value, p));
+            }
+        }
+        return result;
+    }
+
+    private BrowserPage CreatePageInContext(BrowserContext ctx)
+    {
+        var page = ctx.NewPage();
+        _pageToContext[page.Id] = ctx.Id;
+        return page;
+    }
+
+    private bool ClosePageById(string pageId)
+    {
+        var found = FindPage(pageId);
+        if (found is null) return false;
+        _pageToContext.TryRemove(pageId, out _);
+        return found.Value.Context.ClosePage(pageId);
+    }
 
     private async Task HandleHttpRequestAsync(RawHttpContext ctx, CancellationToken ct)
     {
@@ -79,21 +167,21 @@ public sealed class CdpServer : IAsyncDisposable
                 path.StartsWith("/devtools/browser/", StringComparison.OrdinalIgnoreCase))
             {
                 var ws = await ctx.AcceptWebSocketAsync(ct).ConfigureAwait(false);
-                await RunWebSocketSessionAsync(ws, fixedPage: null, ct).ConfigureAwait(false);
+                await RunWebSocketSessionAsync(ws, fixedPage: null, fixedContext: null, ct).ConfigureAwait(false);
                 return;
             }
 
             if (path.StartsWith("/devtools/page/", StringComparison.OrdinalIgnoreCase))
             {
                 var pageId = path["/devtools/page/".Length..];
-                var page = _context.GetPage(pageId);
-                if (page is null)
+                var found = FindPage(pageId);
+                if (found is null)
                 {
                     await ctx.SendTextAsync(404, $"No such target id: {pageId}", ct: ct).ConfigureAwait(false);
                     return;
                 }
                 var ws = await ctx.AcceptWebSocketAsync(ct).ConfigureAwait(false);
-                await RunWebSocketSessionAsync(ws, fixedPage: page, ct).ConfigureAwait(false);
+                await RunWebSocketSessionAsync(ws, fixedPage: found.Value.Page, fixedContext: found.Value.Context, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -129,7 +217,7 @@ public sealed class CdpServer : IAsyncDisposable
                                 !string.IsNullOrWhiteSpace(req.QueryString) && !req.QueryString.Contains('=')
                                     ? Uri.UnescapeDataString(req.QueryString)
                                     : null;
-                var newPage = _context.NewPage();
+                var newPage = CreatePageInContext(_context);
                 if (!string.IsNullOrWhiteSpace(targetUrl) && !targetUrl.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
                 {
                     try { await newPage.NavigateAsync(targetUrl, ct).ConfigureAwait(false); } catch { }
@@ -141,7 +229,7 @@ public sealed class CdpServer : IAsyncDisposable
         if (path.StartsWith("/json/close/", StringComparison.OrdinalIgnoreCase))
         {
             var id = path["/json/close/".Length..];
-            var closed = _context.ClosePage(id);
+            var closed = ClosePageById(id);
             if (closed)
                 await ctx.SendTextAsync(200, "Target is closing", ct: ct).ConfigureAwait(false);
             else
@@ -152,8 +240,8 @@ public sealed class CdpServer : IAsyncDisposable
         if (path.StartsWith("/json/activate/", StringComparison.OrdinalIgnoreCase))
         {
             var id = path["/json/activate/".Length..];
-            var page = _context.GetPage(id);
-            if (page is not null)
+            var found = FindPage(id);
+            if (found is not null)
                 await ctx.SendTextAsync(200, "Target activated", ct: ct).ConfigureAwait(false);
             else
                 await ctx.SendTextAsync(404, $"No such target id: {id}", ct: ct).ConfigureAwait(false);
@@ -180,7 +268,7 @@ public sealed class CdpServer : IAsyncDisposable
     private string BuildTargetListJson()
     {
         var arr = new JsonArray();
-        foreach (var page in _context.Pages)
+        foreach (var (_, page) in GetAllPages())
         {
             arr.Add((JsonNode?)BuildTargetInfoJsonObject(page));
         }
@@ -206,7 +294,7 @@ public sealed class CdpServer : IAsyncDisposable
     private static string BuildProtocolJson()
     {
         var domains = new JsonArray();
-        string[] names = ["Browser", "Target", "Page", "Runtime", "DOM", "Input", "Network", "Emulation", "Security", "Log"];
+        string[] names = ["Browser", "Target", "Page", "Runtime", "DOM", "Input", "Network", "Emulation", "Fetch", "Security", "Log"];
         foreach (var name in names)
         {
             domains.Add((JsonNode?)new JsonObject
@@ -224,10 +312,14 @@ public sealed class CdpServer : IAsyncDisposable
         return root.ToJsonString();
     }
 
-    private async Task RunWebSocketSessionAsync(WebSocketConnection ws, BrowserPage? fixedPage, CancellationToken ct)
+    private async Task RunWebSocketSessionAsync(
+        WebSocketConnection ws,
+        BrowserPage? fixedPage,
+        BrowserContext? fixedContext,
+        CancellationToken ct)
     {
         var connId = Guid.NewGuid().ToString("N");
-        var conn = new CdpClientConnection(connId, ws, fixedPage);
+        var conn = new CdpClientConnection(connId, ws, fixedPage, fixedContext);
         _connections[connId] = conn;
 
         try
@@ -254,7 +346,23 @@ public sealed class CdpServer : IAsyncDisposable
                     var hasParams = root.TryGetProperty("params", out var pEl) && pEl.ValueKind == JsonValueKind.Object;
                     var parameters = hasParams ? pEl.Clone() : JsonDocument.Parse("{}").RootElement;
 
-                    await DispatchCommandAsync(conn, id, method, sessionId, parameters, ct).ConfigureAwait(false);
+                    if (HasActiveFetchForConnection(connId) &&
+                        method is "Page.navigate" or "Page.reload" or "Page.setDocumentContent" or "Target.createTarget")
+                    {
+                        var clonedParams = parameters;
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await DispatchCommandAsync(conn, id, method, sessionId, clonedParams, ct).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }, ct);
+                    }
+                    else
+                    {
+                        await DispatchCommandAsync(conn, id, method, sessionId, parameters, ct).ConfigureAwait(false);
+                    }
                 }
                 catch (JsonException ex)
                 {
@@ -268,10 +376,115 @@ public sealed class CdpServer : IAsyncDisposable
         }
         finally
         {
+            conn.CancelAllPendingFetches();
+            DetachConnectionFetchInterceptors(connId);
             _connections.TryRemove(connId, out _);
             await conn.DisposeAsync().ConfigureAwait(false);
         }
     }
+
+    private bool HasActiveFetchForConnection(string connId)
+    {
+        foreach (var kv in _fetchRegistrations)
+        {
+            if (kv.Value.Connection.Id == connId) return true;
+        }
+        return false;
+    }
+
+    private void DetachConnectionFetchInterceptors(string connId)
+    {
+        var keys = _fetchRegistrations.Where(kv => kv.Value.Connection.Id == connId).Select(kv => kv.Key).ToList();
+        foreach (var k in keys)
+        {
+            if (_fetchRegistrations.TryRemove(k, out var reg))
+            {
+                UpdateContextInterceptor(reg.Context);
+            }
+        }
+    }
+
+    private void UpdateContextInterceptor(BrowserContext context)
+    {
+        var hasAny = _fetchRegistrations.Values.Any(r => r.Context.Id == context.Id);
+        if (!hasAny)
+        {
+            context.Network.RequestInterceptor = null;
+            return;
+        }
+
+        context.Network.RequestInterceptor = async (req, ct) =>
+        {
+            FetchInterceptorRegistration? matched = null;
+            foreach (var reg in _fetchRegistrations.Values)
+            {
+                if (reg.Context.Id == context.Id && reg.Matches(req))
+                {
+                    matched = reg;
+                    break;
+                }
+            }
+
+            if (matched is null) return null;
+
+            var reqId = $"interception-{Interlocked.Increment(ref _nextFetchRequestId)}";
+            var tcs = new TaskCompletionSource<InterceptedResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            matched.Connection.PendingFetches[reqId] = tcs;
+
+            var headersObj = new JsonObject();
+            foreach (var kv in req.Headers)
+            {
+                headersObj[kv.Key] = kv.Value;
+            }
+
+            var reqObj = new JsonObject
+            {
+                ["url"] = req.Url,
+                ["method"] = req.Method,
+                ["headers"] = headersObj
+            };
+            if (req.PostData is not null)
+            {
+                reqObj["postData"] = req.PostData;
+            }
+
+            var pausedParams = new JsonObject
+            {
+                ["requestId"] = reqId,
+                ["request"] = reqObj,
+                ["frameId"] = matched.FrameId,
+                ["resourceType"] = MapCdpResourceType(req.ResourceType)
+            };
+
+            try
+            {
+                await matched.Connection.SendEventAsync(matched.SessionId, "Fetch.requestPaused", pausedParams, ct).ConfigureAwait(false);
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+                return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                matched.Connection.PendingFetches.TryRemove(reqId, out _);
+            }
+        };
+    }
+
+    private static string MapCdpResourceType(string resourceType) => resourceType.ToLowerInvariant() switch
+    {
+        "document" => "Document",
+        "stylesheet" => "Stylesheet",
+        "script" => "Script",
+        "image" => "Image",
+        "font" => "Font",
+        "media" => "Media",
+        "xhr" or "fetch" => "XHR",
+        _ => "Other"
+    };
 
     private async Task DispatchCommandAsync(
         CdpClientConnection conn,
@@ -287,10 +500,9 @@ public sealed class CdpServer : IAsyncDisposable
             var domain = dot >= 0 ? method[..dot] : method;
             var cmd = dot >= 0 ? method[(dot + 1)..] : "";
 
-            // Browser / Target domain commands work at browser level (and sometimes inside sessions).
             if (domain == "Browser")
             {
-                var result = HandleBrowserCommand(cmd, p);
+                var result = HandleBrowserCommand(cmd);
                 await conn.SendResultAsync(id, sessionId, result, ct).ConfigureAwait(false);
                 return;
             }
@@ -301,14 +513,15 @@ public sealed class CdpServer : IAsyncDisposable
                 return;
             }
 
-            // Resolve page for page-level commands.
-            var page = ResolvePage(conn, sessionId);
-            if (page is null && cmd != "enable" && cmd != "disable")
+            var resolved = ResolveTarget(conn, sessionId);
+            if (resolved is null && cmd != "enable" && cmd != "disable")
             {
                 await conn.SendErrorAsync(id, sessionId, -32000, "No target page attached for session.", ct).ConfigureAwait(false);
                 return;
             }
 
+            var page = resolved?.Page;
+            var pageCtx = resolved?.Context ?? _context;
             var sessionState = conn.GetOrCreateSessionState(sessionId ?? page?.Id ?? "");
 
             switch (domain)
@@ -318,12 +531,11 @@ public sealed class CdpServer : IAsyncDisposable
                     return;
 
                 case "Runtime":
-                    var rtResult = HandleRuntimeCommand(page!, sessionState, cmd, p);
-                    await conn.SendResultAsync(id, sessionId, rtResult, ct).ConfigureAwait(false);
+                    await HandleRuntimeCommandAsync(conn, id, sessionId, page!, sessionState, cmd, p, ct).ConfigureAwait(false);
                     return;
 
                 case "DOM":
-                    var domResult = HandleDomCommand(page!, sessionState, cmd, p);
+                    var domResult = await HandleDomCommandAsync(page!, sessionState, cmd, p, ct).ConfigureAwait(false);
                     await conn.SendResultAsync(id, sessionId, domResult, ct).ConfigureAwait(false);
                     return;
 
@@ -333,13 +545,18 @@ public sealed class CdpServer : IAsyncDisposable
                     return;
 
                 case "Network":
-                    var netResult = HandleNetworkCommand(page!, cmd, p);
+                    var netResult = HandleNetworkCommand(pageCtx, page!, cmd, p);
                     await conn.SendResultAsync(id, sessionId, netResult, ct).ConfigureAwait(false);
                     return;
 
                 case "Emulation":
                     HandleEmulationCommand(page!, cmd, p);
                     await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                    return;
+
+                case "Fetch":
+                    var fetchResult = HandleFetchCommand(conn, sessionId, pageCtx, page!, cmd, p);
+                    await conn.SendResultAsync(id, sessionId, fetchResult, ct).ConfigureAwait(false);
                     return;
 
                 case "Security":
@@ -353,7 +570,6 @@ public sealed class CdpServer : IAsyncDisposable
                 case "Profiler":
                 case "Accessibility":
                 case "Storage":
-                case "Fetch":
                 case "ServiceWorker":
                 case "Tracing":
                     await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
@@ -379,16 +595,17 @@ public sealed class CdpServer : IAsyncDisposable
         }
     }
 
-    private BrowserPage? ResolvePage(CdpClientConnection conn, string? sessionId)
+    private (BrowserContext Context, BrowserPage Page)? ResolveTarget(CdpClientConnection conn, string? sessionId)
     {
         if (!string.IsNullOrEmpty(sessionId) && conn.AttachedSessions.TryGetValue(sessionId, out var attachedPageId))
-            return _context.GetPage(attachedPageId);
-        if (conn.FixedPage is not null)
-            return conn.FixedPage;
-        return _context.Pages.Count > 0 ? _context.Pages[0] : null;
+            return FindPage(attachedPageId);
+        if (conn.FixedPage is not null && conn.FixedContext is not null)
+            return (conn.FixedContext, conn.FixedPage);
+        var all = GetAllPages();
+        return all.Count > 0 ? all[0] : null;
     }
 
-    private JsonObject HandleBrowserCommand(string cmd, JsonElement p) => cmd switch
+    private JsonObject HandleBrowserCommand(string cmd) => cmd switch
     {
         "getVersion" => new JsonObject
         {
@@ -424,12 +641,56 @@ public sealed class CdpServer : IAsyncDisposable
     {
         switch (cmd)
         {
+            case "createBrowserContext":
+            {
+                var isolated = CreateIsolatedContext();
+                await conn.SendResultAsync(id, sessionId, new JsonObject
+                {
+                    ["browserContextId"] = isolated.Id
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            case "disposeBrowserContext":
+            {
+                var ctxId = GetString(p, "browserContextId");
+                if (!string.IsNullOrEmpty(ctxId) && ctxId != _context.Id &&
+                    _contexts.TryRemove(ctxId, out var disposedCtx))
+                {
+                    foreach (var pg in disposedCtx.Pages)
+                    {
+                        _pageToContext.TryRemove(pg.Id, out _);
+                        await conn.SendEventAsync(null, "Target.targetDestroyed", new JsonObject { ["targetId"] = pg.Id }, ct).ConfigureAwait(false);
+                    }
+                    disposedCtx.Dispose();
+                }
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
+            }
+
+            case "getBrowserContexts":
+            {
+                var arr = new JsonArray();
+                foreach (var kv in _contexts)
+                {
+                    if (kv.Key != _context.Id)
+                    {
+                        arr.Add((JsonNode?)JsonValue.Create(kv.Key));
+                    }
+                }
+                await conn.SendResultAsync(id, sessionId, new JsonObject
+                {
+                    ["browserContextIds"] = arr
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
             case "getTargets":
             {
                 var infos = new JsonArray();
-                foreach (var page in _context.Pages)
+                foreach (var (ctx, page) in GetAllPages())
                 {
-                    infos.Add((JsonNode?)BuildTargetDescriptor(page, conn));
+                    infos.Add((JsonNode?)BuildTargetDescriptor(ctx, page, conn));
                 }
                 await conn.SendResultAsync(id, sessionId, new JsonObject { ["targetInfos"] = infos }, ct).ConfigureAwait(false);
                 return;
@@ -438,25 +699,35 @@ public sealed class CdpServer : IAsyncDisposable
             case "getTargetInfo":
             {
                 var tid = GetString(p, "targetId");
-                var page = !string.IsNullOrEmpty(tid) ? _context.GetPage(tid) : ResolvePage(conn, sessionId);
-                if (page is null)
+                var target = !string.IsNullOrEmpty(tid) ? FindPage(tid) : ResolveTarget(conn, sessionId);
+                if (target is null)
                     throw new CdpCommandException(-32602, "No target with given id found");
-                await conn.SendResultAsync(id, sessionId, new JsonObject { ["targetInfo"] = BuildTargetDescriptor(page, conn) }, ct).ConfigureAwait(false);
+                await conn.SendResultAsync(id, sessionId, new JsonObject
+                {
+                    ["targetInfo"] = BuildTargetDescriptor(target.Value.Context, target.Value.Page, conn)
+                }, ct).ConfigureAwait(false);
                 return;
             }
 
             case "createTarget":
             {
                 var url = GetString(p, "url");
-                var width = GetInt(p, "width", _context.Options.ViewportWidth);
-                var height = GetInt(p, "height", _context.Options.ViewportHeight);
-                var page = _context.NewPage();
+                var ctxId = GetString(p, "browserContextId");
+                BrowserContext targetCtx = _context;
+                if (!string.IsNullOrEmpty(ctxId) && _contexts.TryGetValue(ctxId, out var matchedCtx))
+                {
+                    targetCtx = matchedCtx;
+                }
+
+                var width = GetInt(p, "width", targetCtx.Options.ViewportWidth);
+                var height = GetInt(p, "height", targetCtx.Options.ViewportHeight);
+                var page = CreatePageInContext(targetCtx);
                 page.SetViewport(width, height);
                 if (!string.IsNullOrWhiteSpace(url) && !url.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
                 {
                     try { await page.NavigateAsync(url, ct).ConfigureAwait(false); } catch { }
                 }
-                var targetInfo = BuildTargetDescriptor(page, conn);
+                var targetInfo = BuildTargetDescriptor(targetCtx, page, conn);
                 await conn.SendEventAsync(null, "Target.targetCreated", new JsonObject { ["targetInfo"] = targetInfo }, ct).ConfigureAwait(false);
                 await conn.SendResultAsync(id, sessionId, new JsonObject { ["targetId"] = page.Id }, ct).ConfigureAwait(false);
                 return;
@@ -465,7 +736,7 @@ public sealed class CdpServer : IAsyncDisposable
             case "closeTarget":
             {
                 var tid = GetString(p, "targetId");
-                var ok = !string.IsNullOrEmpty(tid) && _context.ClosePage(tid);
+                var ok = !string.IsNullOrEmpty(tid) && ClosePageById(tid);
                 if (ok)
                 {
                     await conn.SendEventAsync(null, "Target.targetDestroyed", new JsonObject { ["targetId"] = tid }, ct).ConfigureAwait(false);
@@ -481,13 +752,13 @@ public sealed class CdpServer : IAsyncDisposable
             case "attachToTarget":
             {
                 var tid = GetString(p, "targetId");
-                var page = !string.IsNullOrEmpty(tid) ? _context.GetPage(tid) : null;
-                if (page is null)
+                var found = FindPage(tid);
+                if (found is null)
                     throw new CdpCommandException(-32602, $"No target with given id found: {tid}");
 
                 var newSid = $"session-{Guid.NewGuid():N}";
-                conn.AttachedSessions[newSid] = page.Id;
-                var info = BuildTargetDescriptor(page, conn);
+                conn.AttachedSessions[newSid] = found.Value.Page.Id;
+                var info = BuildTargetDescriptor(found.Value.Context, found.Value.Page, conn);
 
                 await conn.SendEventAsync(null, "Target.attachedToTarget", new JsonObject
                 {
@@ -521,11 +792,11 @@ public sealed class CdpServer : IAsyncDisposable
                 await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
                 if (discover)
                 {
-                    foreach (var page in _context.Pages)
+                    foreach (var (ctx, page) in GetAllPages())
                     {
                         await conn.SendEventAsync(null, "Target.targetCreated", new JsonObject
                         {
-                            ["targetInfo"] = BuildTargetDescriptor(page, conn)
+                            ["targetInfo"] = BuildTargetDescriptor(ctx, page, conn)
                         }, ct).ConfigureAwait(false);
                     }
                 }
@@ -538,14 +809,14 @@ public sealed class CdpServer : IAsyncDisposable
                 await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
                 if (autoAttach)
                 {
-                    foreach (var page in _context.Pages)
+                    foreach (var (ctx, page) in GetAllPages())
                     {
                         var newSid = $"session-{Guid.NewGuid():N}";
                         conn.AttachedSessions[newSid] = page.Id;
                         await conn.SendEventAsync(null, "Target.attachedToTarget", new JsonObject
                         {
                             ["sessionId"] = newSid,
-                            ["targetInfo"] = BuildTargetDescriptor(page, conn),
+                            ["targetInfo"] = BuildTargetDescriptor(ctx, page, conn),
                             ["waitingForDebugger"] = false
                         }, ct).ConfigureAwait(false);
                     }
@@ -566,7 +837,7 @@ public sealed class CdpServer : IAsyncDisposable
         }
     }
 
-    private JsonObject BuildTargetDescriptor(BrowserPage page, CdpClientConnection conn) => new()
+    private static JsonObject BuildTargetDescriptor(BrowserContext ctx, BrowserPage page, CdpClientConnection conn) => new()
     {
         ["targetId"] = page.Id,
         ["type"] = "page",
@@ -574,7 +845,7 @@ public sealed class CdpServer : IAsyncDisposable
         ["url"] = page.Url ?? "about:blank",
         ["attached"] = conn.AttachedSessions.Values.Contains(page.Id),
         ["canAccessOpener"] = false,
-        ["browserContextId"] = _context.Id
+        ["browserContextId"] = ctx.Id
     };
 
     private async Task HandlePageCommandAsync(
@@ -605,6 +876,12 @@ public sealed class CdpServer : IAsyncDisposable
                 var loaderId = Guid.NewGuid().ToString("N");
                 var frameId = page.Id;
 
+                await conn.SendEventAsync(sessionId, "Page.frameAttached", new JsonObject
+                {
+                    ["frameId"] = frameId,
+                    ["parentFrameId"] = ""
+                }, ct).ConfigureAwait(false);
+
                 await conn.SendEventAsync(sessionId, "Page.frameStartedLoading", new JsonObject
                 {
                     ["frameId"] = frameId
@@ -614,7 +891,7 @@ public sealed class CdpServer : IAsyncDisposable
                 try
                 {
                     await page.NavigateAsync(url, ct).ConfigureAwait(false);
-                    state.ClearNodeIds();
+                    await ResetSessionAfterNavigationAsync(conn, sessionId, page, state, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -638,7 +915,7 @@ public sealed class CdpServer : IAsyncDisposable
                 }, ct).ConfigureAwait(false);
 
                 await page.ReloadAsync(ct).ConfigureAwait(false);
-                state.ClearNodeIds();
+                await ResetSessionAfterNavigationAsync(conn, sessionId, page, state, ct).ConfigureAwait(false);
 
                 await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
                 await EmitPageNavigationEventsAsync(conn, sessionId, page, loaderId, ct).ConfigureAwait(false);
@@ -650,7 +927,7 @@ public sealed class CdpServer : IAsyncDisposable
                 var html = GetString(p, "html") ?? "";
                 var loaderId = Guid.NewGuid().ToString("N");
                 await page.SetContentAsync(html, page.Url, ct).ConfigureAwait(false);
-                state.ClearNodeIds();
+                await ResetSessionAfterNavigationAsync(conn, sessionId, page, state, ct).ConfigureAwait(false);
                 await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
                 await EmitPageNavigationEventsAsync(conn, sessionId, page, loaderId, ct).ConfigureAwait(false);
                 return;
@@ -738,9 +1015,16 @@ public sealed class CdpServer : IAsyncDisposable
 
             case "createIsolatedWorld":
             {
-                await conn.SendResultAsync(id, sessionId, new JsonObject { ["executionContextId"] = 1 }, ct).ConfigureAwait(false);
+                await conn.SendResultAsync(id, sessionId, new JsonObject { ["executionContextId"] = state.ExecutionContextId }, ct).ConfigureAwait(false);
                 return;
             }
+
+            case "bringToFront":
+            case "handleJavaScriptDialog":
+            case "setLifecycleEventsEnabled":
+            case "stopLoading":
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
 
             case "getNavigationHistory":
             {
@@ -755,13 +1039,13 @@ public sealed class CdpServer : IAsyncDisposable
                 await conn.SendResultAsync(id, sessionId, new JsonObject
                 {
                     ["currentIndex"] = 0,
-                    ["entries"] = new JsonArray(entry)
+                    ["entries"] = new JsonArray((JsonNode?)entry)
                 }, ct).ConfigureAwait(false);
                 return;
             }
 
             case "close":
-                _context.ClosePage(page.Id);
+                ClosePageById(page.Id);
                 await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
                 return;
 
@@ -769,6 +1053,54 @@ public sealed class CdpServer : IAsyncDisposable
                 await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
                 return;
         }
+    }
+
+    private static async Task ResetSessionAfterNavigationAsync(
+        CdpClientConnection conn,
+        string? sessionId,
+        BrowserPage page,
+        CdpSessionState state,
+        CancellationToken ct)
+    {
+        var oldCtxId = state.ExecutionContextId;
+        state.ClearNodeIds();
+        state.ClearObjects();
+        var newCtxId = state.NextExecutionContext();
+
+        if (state.RuntimeEnabled)
+        {
+            await conn.SendEventAsync(sessionId, "Runtime.executionContextDestroyed", new JsonObject
+            {
+                ["executionContextId"] = oldCtxId
+            }, ct).ConfigureAwait(false);
+
+            await EmitExecutionContextCreatedAsync(conn, sessionId, page, newCtxId, ct).ConfigureAwait(false);
+        }
+    }
+
+    private static Task EmitExecutionContextCreatedAsync(
+        CdpClientConnection conn,
+        string? sessionId,
+        BrowserPage page,
+        int executionContextId,
+        CancellationToken ct)
+    {
+        return conn.SendEventAsync(sessionId, "Runtime.executionContextCreated", new JsonObject
+        {
+            ["context"] = new JsonObject
+            {
+                ["id"] = executionContextId,
+                ["origin"] = GetOrigin(page.Url),
+                ["name"] = "",
+                ["uniqueId"] = $"{page.Id}-{executionContextId}",
+                ["auxData"] = new JsonObject
+                {
+                    ["isDefault"] = true,
+                    ["type"] = "default",
+                    ["frameId"] = page.Id
+                }
+            }
+        }, ct);
     }
 
     private static async Task EmitPageNavigationEventsAsync(
@@ -785,13 +1117,37 @@ public sealed class CdpServer : IAsyncDisposable
             ["frame"] = BuildFrameObject(page, loaderId)
         }, ct).ConfigureAwait(false);
 
+        await conn.SendEventAsync(sessionId, "Page.lifecycleEvent", new JsonObject
+        {
+            ["frameId"] = page.Id,
+            ["loaderId"] = loaderId,
+            ["name"] = "DOMContentLoaded",
+            ["timestamp"] = ts
+        }, ct).ConfigureAwait(false);
+
         await conn.SendEventAsync(sessionId, "Page.domContentEventFired", new JsonObject
         {
             ["timestamp"] = ts
         }, ct).ConfigureAwait(false);
 
+        await conn.SendEventAsync(sessionId, "Page.lifecycleEvent", new JsonObject
+        {
+            ["frameId"] = page.Id,
+            ["loaderId"] = loaderId,
+            ["name"] = "load",
+            ["timestamp"] = ts
+        }, ct).ConfigureAwait(false);
+
         await conn.SendEventAsync(sessionId, "Page.loadEventFired", new JsonObject
         {
+            ["timestamp"] = ts
+        }, ct).ConfigureAwait(false);
+
+        await conn.SendEventAsync(sessionId, "Page.lifecycleEvent", new JsonObject
+        {
+            ["frameId"] = page.Id,
+            ["loaderId"] = loaderId,
+            ["name"] = "networkIdle",
             ["timestamp"] = ts
         }, ct).ConfigureAwait(false);
 
@@ -825,107 +1181,256 @@ public sealed class CdpServer : IAsyncDisposable
         return "null";
     }
 
-    private JsonObject HandleRuntimeCommand(BrowserPage page, CdpSessionState state, string cmd, JsonElement p)
+    private async Task HandleRuntimeCommandAsync(
+        CdpClientConnection conn,
+        long id,
+        string? sessionId,
+        BrowserPage page,
+        CdpSessionState state,
+        string cmd,
+        JsonElement p,
+        CancellationToken ct)
     {
         switch (cmd)
         {
             case "enable":
                 state.RuntimeEnabled = true;
-                return new JsonObject();
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                await EmitExecutionContextCreatedAsync(conn, sessionId, page, state.ExecutionContextId, ct).ConfigureAwait(false);
+                return;
 
             case "disable":
                 state.RuntimeEnabled = false;
-                return new JsonObject();
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
 
             case "evaluate":
             {
                 var expr = GetString(p, "expression") ?? "";
+                var objectGroup = GetString(p, "objectGroup");
+                var returnByValue = GetBool(p, "returnByValue");
                 try
                 {
                     var val = page.Evaluate(expr);
-                    return new JsonObject { ["result"] = ToRemoteObject(val, state) };
+                    await conn.SendResultAsync(id, sessionId, new JsonObject
+                    {
+                        ["result"] = ToRemoteObject(val, state, objectGroup, returnByValue)
+                    }, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    return new JsonObject
-                    {
-                        ["result"] = new JsonObject
-                        {
-                            ["type"] = "object",
-                            ["subtype"] = "error",
-                            ["description"] = ex.Message
-                        },
-                        ["exceptionDetails"] = new JsonObject
-                        {
-                            ["exceptionId"] = 1,
-                            ["text"] = ex.Message,
-                            ["lineNumber"] = 0,
-                            ["columnNumber"] = 0
-                        }
-                    };
+                    await conn.SendResultAsync(id, sessionId, BuildExceptionResult(ex.Message), ct).ConfigureAwait(false);
                 }
+                return;
             }
 
             case "callFunctionOn":
             {
                 var fnDecl = GetString(p, "functionDeclaration") ?? "function(){}";
-                var argsArray = new JsonArray();
+                var objectId = GetString(p, "objectId");
+                var objectGroup = GetString(p, "objectGroup");
+                var returnByValue = GetBool(p, "returnByValue");
+
+                var thisExpr = "null";
+                if (!string.IsNullOrEmpty(objectId))
+                {
+                    var domNode = state.GetObjectNode(objectId);
+                    if (domNode is DomElement el)
+                    {
+                        var sel = BuildUniqueSelector(el);
+                        thisExpr = $"document.querySelector({JsonValue.Create(sel)!.ToJsonString()})";
+                    }
+                    else if (domNode is DomDocument)
+                    {
+                        thisExpr = "document";
+                    }
+                    else if (state.TryGetObject(objectId, out var targetVal))
+                    {
+                        thisExpr = JsValueToJsLiteral(targetVal);
+                    }
+                }
+
+                var argsExprs = new List<string>();
                 if (p.TryGetProperty("arguments", out var argsEl) && argsEl.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var arg in argsEl.EnumerateArray())
                     {
+                        if (arg.TryGetProperty("objectId", out var argObjIdEl) && argObjIdEl.ValueKind == JsonValueKind.String)
+                        {
+                            var argObjId = argObjIdEl.GetString()!;
+                            var argNode = state.GetObjectNode(argObjId);
+                            if (argNode is DomElement argEl)
+                            {
+                                var sel = BuildUniqueSelector(argEl);
+                                argsExprs.Add($"document.querySelector({JsonValue.Create(sel)!.ToJsonString()})");
+                                continue;
+                            }
+                            if (argNode is DomDocument)
+                            {
+                                argsExprs.Add("document");
+                                continue;
+                            }
+                            if (state.TryGetObject(argObjId, out var argVal))
+                            {
+                                argsExprs.Add(JsValueToJsLiteral(argVal));
+                                continue;
+                            }
+                        }
+
                         if (arg.TryGetProperty("value", out var vEl))
                         {
-                            argsArray.Add(JsonNode.Parse(vEl.GetRawText()));
+                            argsExprs.Add(vEl.GetRawText());
                         }
                         else if (arg.TryGetProperty("unserializableValue", out var uvEl))
                         {
-                            argsArray.Add((JsonNode?)JsonValue.Create(uvEl.GetString()));
+                            argsExprs.Add(uvEl.GetString() ?? "undefined");
                         }
                         else
                         {
-                            argsArray.Add(null);
+                            argsExprs.Add("undefined");
                         }
                     }
                 }
 
-                var argsLiteral = argsArray.ToJsonString();
-                var script = $"({fnDecl}).apply(null, {argsLiteral})";
+                var script = $"({fnDecl}).call({thisExpr}{(argsExprs.Count > 0 ? ", " + string.Join(", ", argsExprs) : "")})";
                 try
                 {
                     var val = page.Evaluate(script);
-                    return new JsonObject { ["result"] = ToRemoteObject(val, state) };
+                    await conn.SendResultAsync(id, sessionId, new JsonObject
+                    {
+                        ["result"] = ToRemoteObject(val, state, objectGroup, returnByValue)
+                    }, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    return new JsonObject
-                    {
-                        ["result"] = new JsonObject
-                        {
-                            ["type"] = "object",
-                            ["subtype"] = "error",
-                            ["description"] = ex.Message
-                        },
-                        ["exceptionDetails"] = new JsonObject
-                        {
-                            ["exceptionId"] = 1,
-                            ["text"] = ex.Message,
-                            ["lineNumber"] = 0,
-                            ["columnNumber"] = 0
-                        }
-                    };
+                    await conn.SendResultAsync(id, sessionId, BuildExceptionResult(ex.Message), ct).ConfigureAwait(false);
                 }
+                return;
             }
 
             case "getProperties":
-                return new JsonObject { ["result"] = new JsonArray() };
+            {
+                var objectId = GetString(p, "objectId") ?? "";
+                var ownProperties = GetBool(p, "ownProperties", true);
+                var resultArr = new JsonArray();
+
+                if (state.GetObjectNode(objectId) is DomNode node)
+                {
+                    resultArr.Add((JsonNode?)PropertyDescriptor("nodeName", ToRemoteObject(JsValue.FromString(node.NodeName), state)));
+                    resultArr.Add((JsonNode?)PropertyDescriptor("nodeType", ToRemoteObject(JsValue.FromNumber((int)node.NodeType), state)));
+                    if (node is DomElement el)
+                    {
+                        resultArr.Add((JsonNode?)PropertyDescriptor("tagName", ToRemoteObject(JsValue.FromString(el.UpperTagName), state)));
+                        resultArr.Add((JsonNode?)PropertyDescriptor("id", ToRemoteObject(JsValue.FromString(el.Id), state)));
+                        resultArr.Add((JsonNode?)PropertyDescriptor("className", ToRemoteObject(JsValue.FromString(el.ClassName), state)));
+                    }
+                    resultArr.Add((JsonNode?)PropertyDescriptor("textContent", ToRemoteObject(JsValue.FromString(node.TextContent), state)));
+                }
+                else if (state.TryGetObject(objectId, out var targetVal) && targetVal.ObjectValue is { } jsObj)
+                {
+                    var keys = ownProperties ? jsObj.OwnEnumerableKeys() : jsObj.AllEnumerableKeys();
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var key in keys)
+                    {
+                        if (!seen.Add(key)) continue;
+                        var propVal = jsObj.GetProperty(key);
+                        resultArr.Add((JsonNode?)PropertyDescriptor(key, ToRemoteObject(propVal, state), isOwn: jsObj.HasOwnProperty(key)));
+                    }
+                    if (jsObj is JsArray jsArr && !seen.Contains("length"))
+                    {
+                        resultArr.Add((JsonNode?)PropertyDescriptor("length", ToRemoteObject(JsValue.FromNumber(jsArr.Length), state), enumerable: false));
+                    }
+                }
+
+                await conn.SendResultAsync(id, sessionId, new JsonObject { ["result"] = resultArr }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            case "releaseObject":
+            {
+                var objectId = GetString(p, "objectId");
+                if (!string.IsNullOrEmpty(objectId))
+                {
+                    state.ReleaseObject(objectId);
+                }
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
+            }
+
+            case "releaseObjectGroup":
+            {
+                var objectGroup = GetString(p, "objectGroup");
+                if (!string.IsNullOrEmpty(objectGroup))
+                {
+                    state.ReleaseObjectGroup(objectGroup);
+                }
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
+            }
 
             default:
-                return new JsonObject();
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
         }
     }
 
-    private static JsonObject ToRemoteObject(JsValue val, CdpSessionState state)
+    private static JsonObject PropertyDescriptor(string name, JsonObject value, bool isOwn = true, bool enumerable = true) => new()
+    {
+        ["name"] = name,
+        ["value"] = value,
+        ["writable"] = true,
+        ["enumerable"] = enumerable,
+        ["configurable"] = true,
+        ["isOwn"] = isOwn
+    };
+
+    private static JsonObject BuildExceptionResult(string message) => new()
+    {
+        ["result"] = new JsonObject
+        {
+            ["type"] = "object",
+            ["subtype"] = "error",
+            ["description"] = message
+        },
+        ["exceptionDetails"] = new JsonObject
+        {
+            ["exceptionId"] = 1,
+            ["text"] = message,
+            ["lineNumber"] = 0,
+            ["columnNumber"] = 0
+        }
+    };
+
+    private static string JsValueToJsLiteral(JsValue val)
+    {
+        switch (val.Kind)
+        {
+            case JsValueKind.Undefined:
+                return "undefined";
+            case JsValueKind.Null:
+                return "null";
+            case JsValueKind.Boolean:
+                return val.BooleanValue ? "true" : "false";
+            case JsValueKind.Number:
+                if (double.IsNaN(val.NumberValue)) return "NaN";
+                if (double.IsPositiveInfinity(val.NumberValue)) return "Infinity";
+                if (double.IsNegativeInfinity(val.NumberValue)) return "-Infinity";
+                return val.NumberValue.ToString(CultureInfo.InvariantCulture);
+            case JsValueKind.String:
+                return JsonValue.Create(val.StringValue ?? string.Empty)!.ToJsonString();
+            case JsValueKind.Array:
+            case JsValueKind.Object:
+                return JsValueToJsonNode(val, [])?.ToJsonString() ?? "null";
+            default:
+                return "undefined";
+        }
+    }
+
+    private static JsonObject ToRemoteObject(
+        JsValue val,
+        CdpSessionState state,
+        string? objectGroup = null,
+        bool returnByValue = false)
     {
         switch (val.Kind)
         {
@@ -974,8 +1479,8 @@ public sealed class CdpServer : IAsyncDisposable
                 return new JsonObject
                 {
                     ["type"] = "function",
-                    ["objectId"] = state.RegisterObject(val),
-                    ["description"] = "function () { [native code] }"
+                    ["objectId"] = state.RegisterObject(val, objectGroup),
+                    ["description"] = val.ToJsString()
                 };
 
             case JsValueKind.Array:
@@ -985,14 +1490,27 @@ public sealed class CdpServer : IAsyncDisposable
                 var obj = new JsonObject
                 {
                     ["type"] = "object",
-                    ["objectId"] = state.RegisterObject(val)
+                    ["objectId"] = state.RegisterObject(val, objectGroup)
                 };
-                if (val.Kind == JsValueKind.Array) obj["subtype"] = "array";
-                var converted = JsValueToJsonNode(val, []);
-                if (converted is not null)
-                    obj["value"] = converted;
+                if (val.Kind == JsValueKind.Array)
+                {
+                    obj["subtype"] = "array";
+                    obj["className"] = "Array";
+                }
                 else
+                {
+                    obj["className"] = val.ObjectValue?.ClassName ?? "Object";
+                }
+
+                var converted = JsValueToJsonNode(val, []);
+                if (converted is not null && (returnByValue || val.Kind is JsValueKind.Array or JsValueKind.Object))
+                {
+                    obj["value"] = converted;
+                }
+                else
+                {
                     obj["description"] = val.ToJsString();
+                }
                 return obj;
             }
         }
@@ -1057,7 +1575,12 @@ public sealed class CdpServer : IAsyncDisposable
         }
     }
 
-    private JsonObject HandleDomCommand(BrowserPage page, CdpSessionState state, string cmd, JsonElement p)
+    private async Task<JsonObject> HandleDomCommandAsync(
+        BrowserPage page,
+        CdpSessionState state,
+        string cmd,
+        JsonElement p,
+        CancellationToken ct)
     {
         switch (cmd)
         {
@@ -1111,9 +1634,8 @@ public sealed class CdpServer : IAsyncDisposable
 
             case "getOuterHTML":
             {
-                var nodeId = GetInt(p, "nodeId", 0);
-                var node = state.GetNode(nodeId) ?? page.Document;
-                var html = node is DomDocument doc ? HtmlSerializer.SerializeOuterHtml(doc) : HtmlSerializer.SerializeOuterHtml(node);
+                var node = ResolveDomNode(state, p) ?? page.Document;
+                var html = HtmlSerializer.SerializeOuterHtml(node);
                 return new JsonObject { ["outerHTML"] = html };
             }
 
@@ -1155,10 +1677,43 @@ public sealed class CdpServer : IAsyncDisposable
                 return new JsonObject();
             }
 
-            case "getBoxModel":
+            case "setNodeValue":
             {
                 var nodeId = GetInt(p, "nodeId", 0);
-                if (state.GetNode(nodeId) is not DomElement el)
+                var value = GetString(p, "value") ?? "";
+                var node = state.GetNode(nodeId);
+                if (node is DomText textNode)
+                    textNode.Data = value;
+                else if (node is DomComment commentNode)
+                    commentNode.Data = value;
+                return new JsonObject();
+            }
+
+            case "removeNode":
+            {
+                var nodeId = GetInt(p, "nodeId", 0);
+                var node = state.GetNode(nodeId);
+                node?.Remove();
+                return new JsonObject();
+            }
+
+            case "scrollIntoViewIfNeeded":
+            {
+                if (ResolveDomNode(state, p) is DomElement el)
+                {
+                    var tree = page.RenderLayout();
+                    var rect = tree.GetBoundingRect(el);
+                    if (rect.Width > 0 || rect.Height > 0)
+                    {
+                        await page.ScrollAsync(0, rect.Y, target: null, ct).ConfigureAwait(false);
+                    }
+                }
+                return new JsonObject();
+            }
+
+            case "getBoxModel":
+            {
+                if (ResolveDomNode(state, p) is not DomElement el)
                     throw new CdpCommandException(-32000, "Could not find node with given id");
 
                 var tree = page.RenderLayout();
@@ -1180,8 +1735,7 @@ public sealed class CdpServer : IAsyncDisposable
 
             case "focus":
             {
-                var nodeId = GetInt(p, "nodeId", 0);
-                if (state.GetNode(nodeId) is DomElement el)
+                if (ResolveDomNode(state, p) is DomElement el)
                 {
                     var selector = BuildUniqueSelector(el);
                     if (!string.IsNullOrEmpty(selector))
@@ -1195,28 +1749,39 @@ public sealed class CdpServer : IAsyncDisposable
 
             case "describeNode":
             {
-                var nodeId = GetInt(p, "nodeId", 0);
                 var depth = GetInt(p, "depth", 1);
-                var node = state.GetNode(nodeId) ?? page.Document;
+                var node = ResolveDomNode(state, p) ?? page.Document;
                 return new JsonObject { ["node"] = BuildDomNodeJson(node, state, depth) };
             }
 
             case "resolveNode":
             {
-                var nodeId = GetInt(p, "nodeId", 0);
-                var node = state.GetNode(nodeId);
+                var node = ResolveDomNode(state, p);
                 if (node is null)
                     throw new CdpCommandException(-32000, "No node with given id found");
+
+                var objectGroup = GetString(p, "objectGroup");
+                var objectId = state.RegisterObjectNode(node, objectGroup);
                 return new JsonObject
                 {
                     ["object"] = new JsonObject
                     {
                         ["type"] = "object",
                         ["subtype"] = "node",
-                        ["objectId"] = $"node-{nodeId}",
-                        ["description"] = node is DomElement el ? el.TagName : node.NodeName
+                        ["className"] = node is DomElement el ? $"HTML{char.ToUpperInvariant(el.TagName[0])}{el.TagName[1..]}Element" : "Node",
+                        ["objectId"] = objectId,
+                        ["description"] = node is DomElement e ? e.TagName : node.NodeName
                     }
                 };
+            }
+
+            case "requestNode":
+            {
+                var objectId = GetString(p, "objectId") ?? "";
+                var node = state.GetObjectNode(objectId);
+                if (node is null)
+                    throw new CdpCommandException(-32000, "Could not find node with given object id");
+                return new JsonObject { ["nodeId"] = state.GetOrAssignNodeId(node) };
             }
 
             default:
@@ -1224,11 +1789,171 @@ public sealed class CdpServer : IAsyncDisposable
         }
     }
 
+    private static DomNode? ResolveDomNode(CdpSessionState state, JsonElement p)
+    {
+        var objectId = GetString(p, "objectId");
+        if (!string.IsNullOrEmpty(objectId))
+        {
+            var byObj = state.GetObjectNode(objectId);
+            if (byObj is not null) return byObj;
+        }
+        var nodeId = GetInt(p, "nodeId", GetInt(p, "backendNodeId", 0));
+        return nodeId > 0 ? state.GetNode(nodeId) : null;
+    }
+
+    private JsonObject HandleFetchCommand(
+        CdpClientConnection conn,
+        string? sessionId,
+        BrowserContext pageCtx,
+        BrowserPage page,
+        string cmd,
+        JsonElement p)
+    {
+        var regKey = $"{conn.Id}:{sessionId ?? page.Id}";
+
+        switch (cmd)
+        {
+            case "enable":
+            {
+                var patterns = new List<FetchPattern>();
+                if (p.TryGetProperty("patterns", out var patArr) && patArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var pat in patArr.EnumerateArray())
+                    {
+                        var urlPattern = GetString(pat, "urlPattern") ?? "*";
+                        var resourceType = GetString(pat, "resourceType");
+                        patterns.Add(new FetchPattern(urlPattern, resourceType));
+                    }
+                }
+                if (patterns.Count == 0)
+                {
+                    patterns.Add(new FetchPattern("*", null));
+                }
+
+                _fetchRegistrations[regKey] = new FetchInterceptorRegistration(conn, sessionId, pageCtx, page.Id, patterns);
+                UpdateContextInterceptor(pageCtx);
+                return new JsonObject();
+            }
+
+            case "disable":
+            {
+                conn.CancelAllPendingFetches();
+                if (_fetchRegistrations.TryRemove(regKey, out var removed))
+                {
+                    UpdateContextInterceptor(removed.Context);
+                }
+                return new JsonObject();
+            }
+
+            case "continueRequest":
+            {
+                var requestId = GetString(p, "requestId") ?? "";
+                if (conn.PendingFetches.TryRemove(requestId, out var tcs))
+                {
+                    var overrideUrl = GetString(p, "url");
+                    Dictionary<string, string>? headers = null;
+                    if (p.TryGetProperty("headers", out var hArr) && hArr.ValueKind == JsonValueKind.Array)
+                    {
+                        headers = ParseHeaderArray(hArr);
+                    }
+                    if (overrideUrl is not null || headers is not null)
+                    {
+                        tcs.TrySetResult(new InterceptedResponse(
+                            Fail: false,
+                            ErrorReason: null,
+                            StatusCode: 0,
+                            StatusText: null,
+                            Headers: headers,
+                            Body: null,
+                            OverrideUrl: overrideUrl));
+                    }
+                    else
+                    {
+                        tcs.TrySetResult(null);
+                    }
+                }
+                return new JsonObject();
+            }
+
+            case "failRequest":
+            {
+                var requestId = GetString(p, "requestId") ?? "";
+                var errorReason = GetString(p, "errorReason") ?? "Failed";
+                if (conn.PendingFetches.TryRemove(requestId, out var tcs))
+                {
+                    tcs.TrySetResult(new InterceptedResponse(
+                        Fail: true,
+                        ErrorReason: errorReason,
+                        StatusCode: 0,
+                        StatusText: null,
+                        Headers: null,
+                        Body: null));
+                }
+                return new JsonObject();
+            }
+
+            case "fulfillRequest":
+            {
+                var requestId = GetString(p, "requestId") ?? "";
+                var responseCode = GetInt(p, "responseCode", 200);
+                var responsePhrase = GetString(p, "responsePhrase") ?? RawHttpContext.GetReasonPhrase(responseCode);
+                Dictionary<string, string>? headers = null;
+                if (p.TryGetProperty("responseHeaders", out var hArr) && hArr.ValueKind == JsonValueKind.Array)
+                {
+                    headers = ParseHeaderArray(hArr);
+                }
+                byte[]? body = null;
+                var bodyStr = GetString(p, "body");
+                if (bodyStr is not null)
+                {
+                    try
+                    {
+                        body = Convert.FromBase64String(bodyStr);
+                    }
+                    catch (FormatException)
+                    {
+                        body = Encoding.UTF8.GetBytes(bodyStr);
+                    }
+                }
+
+                if (conn.PendingFetches.TryRemove(requestId, out var tcs))
+                {
+                    tcs.TrySetResult(new InterceptedResponse(
+                        Fail: false,
+                        ErrorReason: null,
+                        StatusCode: responseCode,
+                        StatusText: responsePhrase,
+                        Headers: headers,
+                        Body: body));
+                }
+                return new JsonObject();
+            }
+
+            default:
+                return new JsonObject();
+        }
+    }
+
+    private static Dictionary<string, string> ParseHeaderArray(JsonElement arr)
+    {
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in arr.EnumerateArray())
+        {
+            var name = GetString(item, "name");
+            var val = GetString(item, "value") ?? "";
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                dict[name] = val;
+            }
+        }
+        return dict;
+    }
+
     private static JsonArray RectToQuad(LayoutRect r) => new(
-        (double)r.X, (double)r.Y,
-        (double)(r.X + r.Width), (double)r.Y,
-        (double)(r.X + r.Width), (double)(r.Y + r.Height),
-        (double)r.X, (double)(r.Y + r.Height));
+        (JsonNode?)JsonValue.Create((double)r.X), (JsonNode?)JsonValue.Create((double)r.Y),
+        (JsonNode?)JsonValue.Create((double)(r.X + r.Width)), (JsonNode?)JsonValue.Create((double)r.Y),
+        (JsonNode?)JsonValue.Create((double)(r.X + r.Width)), (JsonNode?)JsonValue.Create((double)(r.Y + r.Height)),
+        (JsonNode?)JsonValue.Create((double)r.X), (JsonNode?)JsonValue.Create((double)(r.Y + r.Height)));
 
     private static JsonObject BuildDomNodeJson(DomNode node, CdpSessionState state, int depth)
     {
@@ -1284,12 +2009,15 @@ public sealed class CdpServer : IAsyncDisposable
                 var type = GetString(p, "type") ?? "";
                 var x = (float)GetDouble(p, "x", 0);
                 var y = (float)GetDouble(p, "y", 0);
-                if (type is "mouseReleased" or "mousePressed")
+                if (type == "mouseReleased")
                 {
-                    if (type == "mouseReleased")
-                    {
-                        await page.ClickAtAsync(x, y, ct).ConfigureAwait(false);
-                    }
+                    await page.ClickAtAsync(x, y, ct).ConfigureAwait(false);
+                }
+                else if (type == "mouseWheel")
+                {
+                    var dx = (float)GetDouble(p, "deltaX", 0);
+                    var dy = (float)GetDouble(p, "deltaY", 0);
+                    await page.ScrollAsync(dx, dy, target: null, ct).ConfigureAwait(false);
                 }
                 break;
             }
@@ -1320,7 +2048,7 @@ public sealed class CdpServer : IAsyncDisposable
         }
     }
 
-    private JsonObject HandleNetworkCommand(BrowserPage page, string cmd, JsonElement p)
+    private static JsonObject HandleNetworkCommand(BrowserContext pageCtx, BrowserPage page, string cmd, JsonElement p)
     {
         switch (cmd)
         {
@@ -1331,11 +2059,11 @@ public sealed class CdpServer : IAsyncDisposable
                 IReadOnlyList<BrowserCookie> cookies;
                 if (cmd == "getCookies" && Uri.TryCreate(page.Url, UriKind.Absolute, out var pageUri))
                 {
-                    cookies = _context.Cookies.GetCookies(pageUri);
+                    cookies = pageCtx.Cookies.GetCookies(pageUri);
                 }
                 else
                 {
-                    cookies = _context.Cookies.GetAllCookies();
+                    cookies = pageCtx.Cookies.GetAllCookies();
                 }
 
                 foreach (var c in cookies)
@@ -1356,7 +2084,7 @@ public sealed class CdpServer : IAsyncDisposable
 
             case "setCookie":
             {
-                var ok = TrySetCookie(p, page.Url);
+                var ok = TrySetCookie(pageCtx, p, page.Url);
                 return new JsonObject { ["success"] = ok };
             }
 
@@ -1366,7 +2094,7 @@ public sealed class CdpServer : IAsyncDisposable
                 {
                     foreach (var cEl in cArr.EnumerateArray())
                     {
-                        TrySetCookie(cEl, page.Url);
+                        TrySetCookie(pageCtx, cEl, page.Url);
                     }
                 }
                 return new JsonObject();
@@ -1379,13 +2107,13 @@ public sealed class CdpServer : IAsyncDisposable
                 var path = GetString(p, "path");
                 if (!string.IsNullOrEmpty(name))
                 {
-                    _context.Cookies.DeleteCookies(name, domain, path);
+                    pageCtx.Cookies.DeleteCookies(name, domain, path);
                 }
                 return new JsonObject();
             }
 
             case "clearBrowserCookies":
-                _context.Cookies.Clear();
+                pageCtx.Cookies.Clear();
                 return new JsonObject();
 
             case "setExtraHTTPHeaders":
@@ -1417,7 +2145,7 @@ public sealed class CdpServer : IAsyncDisposable
         }
     }
 
-    private bool TrySetCookie(JsonElement p, string currentUrl)
+    private static bool TrySetCookie(BrowserContext pageCtx, JsonElement p, string currentUrl)
     {
         var name = GetString(p, "name");
         var value = GetString(p, "value") ?? "";
@@ -1443,7 +2171,7 @@ public sealed class CdpServer : IAsyncDisposable
             uri = parsed;
         }
 
-        _context.Cookies.SetCookie(new BrowserCookie(name, value, domain, path, secure, httpOnly, expires), uri);
+        pageCtx.Cookies.SetCookie(new BrowserCookie(name, value, domain, path, secure, httpOnly, expires), uri);
         return true;
     }
 
@@ -1495,6 +2223,41 @@ public sealed class CdpServer : IAsyncDisposable
         return string.Join(" > ", parts);
     }
 
+    private static bool WildcardMatch(string pattern, string input)
+    {
+        if (pattern == "*") return true;
+        var pi = 0;
+        var ii = 0;
+        var starIdx = -1;
+        var matchIdx = 0;
+
+        while (ii < input.Length)
+        {
+            if (pi < pattern.Length && (pattern[pi] == '?' || char.ToLowerInvariant(pattern[pi]) == char.ToLowerInvariant(input[ii])))
+            {
+                pi++;
+                ii++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starIdx = pi++;
+                matchIdx = ii;
+            }
+            else if (starIdx != -1)
+            {
+                pi = starIdx + 1;
+                ii = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pi < pattern.Length && pattern[pi] == '*') pi++;
+        return pi == pattern.Length;
+    }
+
     private static string? GetString(JsonElement el, string prop) =>
         el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString()
@@ -1525,6 +2288,38 @@ public sealed class CdpServer : IAsyncDisposable
             ? v.GetDouble()
             : defaultValue;
 
+    private sealed record FetchPattern(string UrlPattern, string? ResourceType);
+
+    private sealed class FetchInterceptorRegistration(
+        CdpClientConnection connection,
+        string? sessionId,
+        BrowserContext context,
+        string frameId,
+        List<FetchPattern> patterns)
+    {
+        public CdpClientConnection Connection { get; } = connection;
+        public string? SessionId { get; } = sessionId;
+        public BrowserContext Context { get; } = context;
+        public string FrameId { get; } = frameId;
+        public List<FetchPattern> Patterns { get; } = patterns;
+
+        public bool Matches(InterceptedRequest req)
+        {
+            foreach (var p in Patterns)
+            {
+                if (!WildcardMatch(p.UrlPattern, req.Url)) continue;
+                if (!string.IsNullOrEmpty(p.ResourceType) &&
+                    !string.Equals(p.ResourceType, req.ResourceType, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(p.ResourceType, MapCdpResourceType(req.ResourceType), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
     private sealed class CdpCommandException(int code, string message) : Exception(message)
     {
         public int Code { get; } = code;
@@ -1534,13 +2329,18 @@ public sealed class CdpServer : IAsyncDisposable
     {
         private int _nextNodeId = 1;
         private int _nextObjectId = 1;
+        private int _executionContextId = 1;
         private readonly Dictionary<DomNode, int> _nodeToId = [];
         private readonly Dictionary<int, DomNode> _idToNode = [];
-        private readonly Dictionary<string, JsValue> _objects = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (JsValue Value, string? Group)> _objects = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (DomNode Node, string? Group)> _objectNodes = new(StringComparer.Ordinal);
 
         public bool PageEnabled { get; set; }
         public bool RuntimeEnabled { get; set; }
         public bool DomEnabled { get; set; }
+        public int ExecutionContextId => _executionContextId;
+
+        public int NextExecutionContext() => ++_executionContextId;
 
         public int GetOrAssignNodeId(DomNode node)
         {
@@ -1562,24 +2362,82 @@ public sealed class CdpServer : IAsyncDisposable
             _nextNodeId = 1;
         }
 
-        public string RegisterObject(JsValue value)
+        public string RegisterObject(JsValue value, string? objectGroup = null)
         {
             var id = $"obj-{_nextObjectId++}";
-            _objects[id] = value;
+            _objects[id] = (value, objectGroup);
             return id;
+        }
+
+        public string RegisterObjectNode(DomNode node, string? objectGroup = null)
+        {
+            var id = $"node-{_nextObjectId++}";
+            _objectNodes[id] = (node, objectGroup);
+            return id;
+        }
+
+        public bool TryGetObject(string objectId, out JsValue value)
+        {
+            if (_objects.TryGetValue(objectId, out var entry))
+            {
+                value = entry.Value;
+                return true;
+            }
+            value = JsValue.Undefined;
+            return false;
+        }
+
+        public DomNode? GetObjectNode(string objectId) =>
+            _objectNodes.TryGetValue(objectId, out var entry) ? entry.Node : null;
+
+        public void ReleaseObject(string objectId)
+        {
+            _objects.Remove(objectId);
+            _objectNodes.Remove(objectId);
+        }
+
+        public void ReleaseObjectGroup(string objectGroup)
+        {
+            var objKeys = _objects.Where(kv => kv.Value.Group == objectGroup).Select(kv => kv.Key).ToList();
+            foreach (var k in objKeys) _objects.Remove(k);
+
+            var nodeKeys = _objectNodes.Where(kv => kv.Value.Group == objectGroup).Select(kv => kv.Key).ToList();
+            foreach (var k in nodeKeys) _objectNodes.Remove(k);
+        }
+
+        public void ClearObjects()
+        {
+            _objects.Clear();
+            _objectNodes.Clear();
+            _nextObjectId = 1;
         }
     }
 
-    private sealed class CdpClientConnection(string id, WebSocketConnection ws, BrowserPage? fixedPage) : IAsyncDisposable
+    private sealed class CdpClientConnection(
+        string id,
+        WebSocketConnection ws,
+        BrowserPage? fixedPage,
+        BrowserContext? fixedContext) : IAsyncDisposable
     {
         public string Id { get; } = id;
         public WebSocketConnection WebSocket { get; } = ws;
         public BrowserPage? FixedPage { get; } = fixedPage;
+        public BrowserContext? FixedContext { get; } = fixedContext;
         public ConcurrentDictionary<string, string> AttachedSessions { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, CdpSessionState> SessionStates { get; } = new(StringComparer.Ordinal);
+        public ConcurrentDictionary<string, TaskCompletionSource<InterceptedResponse?>> PendingFetches { get; } = new(StringComparer.Ordinal);
 
         public CdpSessionState GetOrCreateSessionState(string key) =>
             SessionStates.GetOrAdd(key, static _ => new CdpSessionState());
+
+        public void CancelAllPendingFetches()
+        {
+            foreach (var kv in PendingFetches)
+            {
+                kv.Value.TrySetResult(null);
+            }
+            PendingFetches.Clear();
+        }
 
         public Task SendResultAsync(long cmdId, string? sessionId, JsonObject result, CancellationToken ct)
         {
@@ -1621,6 +2479,10 @@ public sealed class CdpServer : IAsyncDisposable
             return WebSocket.SendTextAsync(msg.ToJsonString(), ct);
         }
 
-        public ValueTask DisposeAsync() => WebSocket.DisposeAsync();
+        public ValueTask DisposeAsync()
+        {
+            CancelAllPendingFetches();
+            return WebSocket.DisposeAsync();
+        }
     }
 }

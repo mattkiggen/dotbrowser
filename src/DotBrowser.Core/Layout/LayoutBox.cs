@@ -29,6 +29,7 @@ public sealed class LayoutTextLine
     public bool Bold { get; set; }
     public bool Italic { get; set; }
     public bool Monospace { get; set; }
+    public string FontFamily { get; set; } = string.Empty;
     public RgbaColor Color { get; set; } = RgbaColor.Black;
     public string TextDecoration { get; set; } = "none";
     public DomElement? Element { get; set; }
@@ -55,6 +56,7 @@ public sealed class LayoutBox
     public float ListMarkerY { get; set; }
     public bool IsAnonymous { get; set; }
     public bool IsInlineFragment { get; set; }
+    public bool IsOutOfFlow { get; set; }
 
     public void UpdateBoxRects()
     {
@@ -100,6 +102,52 @@ public sealed class LayoutBox
             Children[i].Translate(dx, dy);
         }
     }
+
+    /// <summary>
+    /// Returns children in stable paint order (ascending ZIndex, then DOM order).
+    /// Avoids allocating when all children have ZIndex == 0.
+    /// </summary>
+    public static IReadOnlyList<LayoutBox> GetPaintOrderedChildren(List<LayoutBox> children)
+    {
+        if (children.Count <= 1)
+        {
+            return children;
+        }
+
+        var hasNonZero = false;
+        for (var i = 0; i < children.Count; i++)
+        {
+            if (children[i].Style.ZIndex != 0)
+            {
+                hasNonZero = true;
+                break;
+            }
+        }
+
+        if (!hasNonZero)
+        {
+            return children;
+        }
+
+        var indexed = new (LayoutBox Box, int Z, int Index)[children.Count];
+        for (var i = 0; i < children.Count; i++)
+        {
+            indexed[i] = (children[i], children[i].Style.ZIndex, i);
+        }
+
+        Array.Sort(indexed, static (a, b) =>
+        {
+            var c = a.Z.CompareTo(b.Z);
+            return c != 0 ? c : a.Index.CompareTo(b.Index);
+        });
+
+        var sorted = new LayoutBox[children.Count];
+        for (var i = 0; i < indexed.Length; i++)
+        {
+            sorted[i] = indexed[i].Box;
+        }
+        return sorted;
+    }
 }
 
 public sealed class LayoutTree
@@ -124,10 +172,11 @@ public sealed class LayoutTree
             return null;
         }
 
-        // Check children in reverse order (later siblings paint on top)
-        for (var i = box.Children.Count - 1; i >= 0; i--)
+        // Check children in reverse paint order (highest ZIndex, then later siblings)
+        var ordered = LayoutBox.GetPaintOrderedChildren(box.Children);
+        for (var i = ordered.Count - 1; i >= 0; i--)
         {
-            var hit = HitTestBox(box.Children[i], x, y);
+            var hit = HitTestBox(ordered[i], x, y);
             if (hit is not null)
             {
                 return hit;

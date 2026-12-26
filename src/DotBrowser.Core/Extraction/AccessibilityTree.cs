@@ -88,6 +88,115 @@ public static class AccessibilityTree
         return new AccessibilitySnapshot(textTree, json, elementRefs);
     }
 
+    public static string Diff(AccessibilitySnapshot? previous, AccessibilitySnapshot current)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+
+        var currLines = SplitLines(current.TextTree);
+        if (previous is null)
+        {
+            var sbAll = new StringBuilder();
+            foreach (var line in currLines)
+            {
+                sbAll.Append("+ ").AppendLine(line);
+            }
+            return sbAll.ToString().TrimEnd();
+        }
+
+        var prevLines = SplitLines(previous.TextTree);
+        if (prevLines.Length == currLines.Length)
+        {
+            var identical = true;
+            for (var i = 0; i < prevLines.Length; i++)
+            {
+                if (!string.Equals(prevLines[i], currLines[i], StringComparison.Ordinal))
+                {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical)
+            {
+                return "(no changes)";
+            }
+        }
+
+        // Guard against quadratic memory on huge snapshots.
+        var sb = new StringBuilder();
+        if (prevLines.Length * currLines.Length > 250_000)
+        {
+            var prevSet = new HashSet<string>(prevLines, StringComparer.Ordinal);
+            var currSet = new HashSet<string>(currLines, StringComparer.Ordinal);
+            foreach (var line in prevLines)
+            {
+                if (!currSet.Contains(line))
+                {
+                    sb.Append("- ").AppendLine(line);
+                }
+            }
+            foreach (var line in currLines)
+            {
+                if (!prevSet.Contains(line))
+                {
+                    sb.Append("+ ").AppendLine(line);
+                }
+            }
+            var largeResult = sb.ToString().TrimEnd();
+            return string.IsNullOrEmpty(largeResult) ? "(no changes)" : largeResult;
+        }
+
+        var n = prevLines.Length;
+        var m = currLines.Length;
+        var lcs = new int[n + 1, m + 1];
+        for (var i = n - 1; i >= 0; i--)
+        {
+            for (var j = m - 1; j >= 0; j--)
+            {
+                if (string.Equals(prevLines[i], currLines[j], StringComparison.Ordinal))
+                {
+                    lcs[i, j] = lcs[i + 1, j + 1] + 1;
+                }
+                else
+                {
+                    lcs[i, j] = Math.Max(lcs[i + 1, j], lcs[i, j + 1]);
+                }
+            }
+        }
+
+        var pi = 0;
+        var ci = 0;
+        while (pi < n || ci < m)
+        {
+            if (pi < n && ci < m && string.Equals(prevLines[pi], currLines[ci], StringComparison.Ordinal))
+            {
+                pi++;
+                ci++;
+            }
+            else if (pi < n && (ci == m || lcs[pi + 1, ci] >= lcs[pi, ci + 1]))
+            {
+                sb.Append("- ").AppendLine(prevLines[pi]);
+                pi++;
+            }
+            else
+            {
+                sb.Append("+ ").AppendLine(currLines[ci]);
+                ci++;
+            }
+        }
+
+        var result = sb.ToString().TrimEnd();
+        return string.IsNullOrEmpty(result) ? "(no changes)" : result;
+    }
+
+    private static string[] SplitLines(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return [];
+        }
+        return text.Replace("\r\n", "\n").Split('\n');
+    }
+
     private static void VisitElement(
         DomElement el,
         List<AccessibilityNode> parentChildren,

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DotBrowser.Core.Browser;
@@ -73,12 +74,16 @@ internal static class CliCommands
 
     private sealed class CommonOptions
     {
-        public string? Url { get; set; }
         public int ViewportWidth { get; set; } = 1280;
         public int ViewportHeight { get; set; } = 720;
         public bool JavaScriptEnabled { get; set; } = true;
         public int TimeoutMs { get; set; } = 30_000;
         public string? OutputPath { get; set; }
+        public string? StorageStatePath { get; set; }
+        public string? ProxyUrl { get; set; }
+        public bool BlockPrivateIps { get; set; }
+        public bool? AllowFileUrls { get; set; }
+        public HashSet<string> BlockedResourceTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> Positionals { get; } = [];
     }
@@ -89,6 +94,8 @@ internal static class CliCommands
         var mode = defaultMode;
         var json = false;
         var interactive = false;
+        var mainOnly = false;
+        var diff = false;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -103,6 +110,8 @@ internal static class CliCommands
                 case "--snapshot": mode = FetchMode.Snapshot; break;
                 case "--json": json = true; break;
                 case "--interactive": interactive = true; break;
+                case "--main-only": mainOnly = true; break;
+                case "--diff": diff = true; break;
                 default:
                     if (arg.StartsWith('-'))
                         throw new CliUsageException($"Unknown option: {arg}");
@@ -112,21 +121,28 @@ internal static class CliCommands
         }
 
         var url = RequireUrl(opts);
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-
-        string output = mode switch
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
         {
-            FetchMode.Html => page.GetHtml(),
-            FetchMode.Text => page.GetText(),
-            FetchMode.Markdown or FetchMode.Auto => page.ToMarkdown(),
-            FetchMode.Links => FormatLinks(page, json),
-            FetchMode.Snapshot => FormatSnapshot(page, json, interactive),
-            _ => page.ToMarkdown()
-        };
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
 
-        await WriteOutputAsync(output, opts.OutputPath).ConfigureAwait(false);
-        return 0;
+            string output = mode switch
+            {
+                FetchMode.Html => page.GetHtml(),
+                FetchMode.Text => page.GetText(),
+                FetchMode.Markdown or FetchMode.Auto => page.ToMarkdown(mainOnly),
+                FetchMode.Links => FormatLinks(page, json),
+                FetchMode.Snapshot => FormatSnapshot(page, json, interactive, diff),
+                _ => page.ToMarkdown(mainOnly)
+            };
+
+            await WriteOutputAsync(output, opts.OutputPath).ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunLinksAsync(string[] args)
@@ -144,10 +160,17 @@ internal static class CliCommands
         }
 
         var url = RequireUrl(opts);
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-        await WriteOutputAsync(FormatLinks(page, json), opts.OutputPath).ConfigureAwait(false);
-        return 0;
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
+        {
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
+            await WriteOutputAsync(FormatLinks(page, json), opts.OutputPath).ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunSnapshotAsync(string[] args)
@@ -155,6 +178,7 @@ internal static class CliCommands
         var opts = new CommonOptions();
         var json = false;
         var interactive = false;
+        var diff = false;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -162,15 +186,23 @@ internal static class CliCommands
             if (TryConsumeCommonFlag(args, ref i, opts)) continue;
             if (arg == "--json") json = true;
             else if (arg == "--interactive") interactive = true;
+            else if (arg == "--diff") diff = true;
             else if (arg.StartsWith('-')) throw new CliUsageException($"Unknown option: {arg}");
             else opts.Positionals.Add(arg);
         }
 
         var url = RequireUrl(opts);
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-        await WriteOutputAsync(FormatSnapshot(page, json, interactive), opts.OutputPath).ConfigureAwait(false);
-        return 0;
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
+        {
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
+            await WriteOutputAsync(FormatSnapshot(page, json, interactive, diff), opts.OutputPath).ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunExtractAsync(string[] args)
@@ -204,11 +236,18 @@ internal static class CliCommands
             ? await File.ReadAllTextAsync(specArg[1..]).ConfigureAwait(false)
             : specArg;
 
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-        var result = page.Extract(specJson);
-        await WriteOutputAsync(result, opts.OutputPath).ConfigureAwait(false);
-        return 0;
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
+        {
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
+            var result = page.Extract(specJson);
+            await WriteOutputAsync(result, opts.OutputPath).ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunEvalAsync(string[] args)
@@ -229,22 +268,29 @@ internal static class CliCommands
         var url = opts.Positionals[0];
         var script = opts.Positionals[1];
 
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-        var value = page.Evaluate(script);
-        string output;
-        if (value.Kind is JsValueKind.Object or JsValueKind.Array)
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
         {
-            var node = JsValueToJsonNode(value, []);
-            output = node is not null ? node.ToJsonString() : value.ToJsString();
-        }
-        else
-        {
-            output = value.ToJsString();
-        }
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
+            var value = page.Evaluate(script);
+            string output;
+            if (value.Kind is JsValueKind.Object or JsValueKind.Array)
+            {
+                var node = JsValueToJsonNode(value, []);
+                output = node is not null ? node.ToJsonString() : value.ToJsString();
+            }
+            else
+            {
+                output = value.ToJsString();
+            }
 
-        await WriteOutputAsync(output, opts.OutputPath).ConfigureAwait(false);
-        return 0;
+            await WriteOutputAsync(output, opts.OutputPath).ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunScreenshotAsync(string[] args)
@@ -264,12 +310,19 @@ internal static class CliCommands
         var url = RequireUrl(opts);
         var outPath = string.IsNullOrWhiteSpace(opts.OutputPath) ? "screenshot.png" : opts.OutputPath;
 
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-        var png = page.ScreenshotPng(fullPage);
-        await File.WriteAllBytesAsync(outPath, png).ConfigureAwait(false);
-        Console.WriteLine($"Saved screenshot ({png.Length} bytes) to {outPath}");
-        return 0;
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
+        {
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
+            var png = page.ScreenshotPng(fullPage);
+            await File.WriteAllBytesAsync(outPath, png).ConfigureAwait(false);
+            Console.WriteLine($"Saved screenshot ({png.Length} bytes) to {outPath}");
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunPdfAsync(string[] args)
@@ -287,16 +340,24 @@ internal static class CliCommands
         var url = RequireUrl(opts);
         var outPath = string.IsNullOrWhiteSpace(opts.OutputPath) ? "page.pdf" : opts.OutputPath;
 
-        using var ctx = CreateContext(opts);
-        var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
-        var pdf = page.PrintPdf();
-        await File.WriteAllBytesAsync(outPath, pdf).ConfigureAwait(false);
-        Console.WriteLine($"Saved PDF ({pdf.Length} bytes) to {outPath}");
-        return 0;
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: true);
+        try
+        {
+            var page = await LoadPageAsync(ctx, url, opts).ConfigureAwait(false);
+            var pdf = page.PrintPdf();
+            await File.WriteAllBytesAsync(outPath, pdf).ConfigureAwait(false);
+            Console.WriteLine($"Saved PDF ({pdf.Length} bytes) to {outPath}");
+            return 0;
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
     }
 
     private static async Task<int> RunServeAsync(string[] args)
     {
+        var opts = new CommonOptions();
         var enableCdp = false;
         var enableWd = false;
         var cdpPort = 9222;
@@ -305,6 +366,7 @@ internal static class CliCommands
 
         for (var i = 0; i < args.Length; i++)
         {
+            if (TryConsumeCommonFlag(args, ref i, opts)) continue;
             var arg = args[i];
             switch (arg)
             {
@@ -341,6 +403,9 @@ internal static class CliCommands
             shutdownCts.Cancel();
         };
 
+        var browserOptions = BuildBrowserOptions(opts, defaultAllowFileUrls: false);
+        using var cdpContext = CreateContext(opts, defaultAllowFileUrls: false);
+
         CdpServer? cdpServer = null;
         WebDriverServer? wdServer = null;
 
@@ -348,14 +413,14 @@ internal static class CliCommands
         {
             if (enableCdp)
             {
-                cdpServer = new CdpServer(host, cdpPort);
+                cdpServer = new CdpServer(host, cdpPort, cdpContext);
                 await cdpServer.StartAsync(shutdownCts.Token).ConfigureAwait(false);
                 Console.WriteLine($"CDP listening on http://{host}:{cdpServer.Port} ({cdpServer.WebSocketUrl})");
             }
 
             if (enableWd)
             {
-                wdServer = new WebDriverServer(host, wdPort);
+                wdServer = new WebDriverServer(host, wdPort, browserOptions);
                 await wdServer.StartAsync(shutdownCts.Token).ConfigureAwait(false);
                 Console.WriteLine($"WebDriver listening on http://{host}:{wdServer.Port}");
             }
@@ -373,6 +438,7 @@ internal static class CliCommands
         }
         finally
         {
+            SaveStorageState(cdpContext, opts.StorageStatePath);
             if (wdServer is not null) await wdServer.DisposeAsync().ConfigureAwait(false);
             if (cdpServer is not null) await cdpServer.DisposeAsync().ConfigureAwait(false);
         }
@@ -383,19 +449,29 @@ internal static class CliCommands
     private static async Task<int> RunMcpAsync(string[] args)
     {
         var opts = new CommonOptions();
+        var useHttp = false;
+        var host = "127.0.0.1";
+        var port = 3000;
+
         for (var i = 0; i < args.Length; i++)
         {
             if (TryConsumeCommonFlag(args, ref i, opts)) continue;
-            throw new CliUsageException($"Unknown option for mcp: {args[i]}");
+            var arg = args[i];
+            switch (arg)
+            {
+                case "--http":
+                    useHttp = true;
+                    break;
+                case "--port":
+                    port = ParsePort(RequireNext(args, ref i, "--port"));
+                    break;
+                case "--host":
+                    host = RequireNext(args, ref i, "--host");
+                    break;
+                default:
+                    throw new CliUsageException($"Unknown option for mcp: {arg}");
+            }
         }
-
-        var browserOptions = new BrowserOptions
-        {
-            ViewportWidth = opts.ViewportWidth,
-            ViewportHeight = opts.ViewportHeight,
-            JavaScriptEnabled = opts.JavaScriptEnabled,
-            Timeout = TimeSpan.FromMilliseconds(opts.TimeoutMs)
-        };
 
         using var shutdownCts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -404,8 +480,29 @@ internal static class CliCommands
             shutdownCts.Cancel();
         };
 
-        using var server = new McpServer(options: browserOptions);
-        await server.RunAsync(Console.In, Console.Out, shutdownCts.Token).ConfigureAwait(false);
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: false);
+        using var server = new McpServer(context: ctx);
+        try
+        {
+            if (useHttp)
+            {
+                server.HttpStarted += boundPort =>
+                {
+                    Console.WriteLine($"MCP HTTP listening on http://{host}:{boundPort}/mcp (health: /health)");
+                    Console.Out.Flush();
+                };
+                await server.RunHttpAsync(host, port, shutdownCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                await server.RunAsync(Console.In, Console.Out, shutdownCts.Token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            SaveStorageState(ctx, opts.StorageStatePath);
+        }
+
         return 0;
     }
 
@@ -446,6 +543,36 @@ internal static class CliCommands
                 if (!int.TryParse(msStr, out var ms) || ms <= 0)
                     throw new CliUsageException($"Invalid timeout value: {msStr}");
                 opts.TimeoutMs = ms;
+                return true;
+            }
+
+            case "--storage-state":
+                opts.StorageStatePath = RequireNext(args, ref i, "--storage-state");
+                return true;
+
+            case "--proxy":
+                opts.ProxyUrl = RequireNext(args, ref i, "--proxy");
+                return true;
+
+            case "--block-private-ips":
+                opts.BlockPrivateIps = true;
+                return true;
+
+            case "--allow-file-urls":
+                opts.AllowFileUrls = true;
+                return true;
+
+            case "--no-file-urls":
+                opts.AllowFileUrls = false;
+                return true;
+
+            case "--block-resources":
+            {
+                var csv = RequireNext(args, ref i, "--block-resources");
+                foreach (var item in csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    opts.BlockedResourceTypes.Add(item);
+                }
                 return true;
             }
 
@@ -490,21 +617,50 @@ internal static class CliCommands
         return port;
     }
 
-    private static BrowserContext CreateContext(CommonOptions opts)
+    private static BrowserOptions BuildBrowserOptions(CommonOptions opts, bool defaultAllowFileUrls)
     {
         var browserOptions = new BrowserOptions
         {
             ViewportWidth = opts.ViewportWidth,
             ViewportHeight = opts.ViewportHeight,
             JavaScriptEnabled = opts.JavaScriptEnabled,
-            Timeout = TimeSpan.FromMilliseconds(opts.TimeoutMs)
+            Timeout = TimeSpan.FromMilliseconds(opts.TimeoutMs),
+            AllowFileUrls = opts.AllowFileUrls ?? defaultAllowFileUrls,
+            BlockPrivateIps = opts.BlockPrivateIps,
+            ProxyUrl = opts.ProxyUrl,
+            BlockedResourceTypes = new HashSet<string>(opts.BlockedResourceTypes, StringComparer.OrdinalIgnoreCase)
         };
-        var ctx = new BrowserContext(browserOptions);
-        if (opts.Headers.Count > 0)
+        foreach (var kv in opts.Headers)
         {
-            ctx.Network.SetExtraHeaders(opts.Headers);
+            browserOptions.ExtraHeaders[kv.Key] = kv.Value;
+        }
+        return browserOptions;
+    }
+
+    private static BrowserContext CreateContext(CommonOptions opts, bool defaultAllowFileUrls)
+    {
+        var browserOptions = BuildBrowserOptions(opts, defaultAllowFileUrls);
+        var ctx = new BrowserContext(browserOptions);
+        if (!string.IsNullOrWhiteSpace(opts.StorageStatePath) && File.Exists(opts.StorageStatePath))
+        {
+            var json = File.ReadAllText(opts.StorageStatePath);
+            ctx.ImportStorageStateJson(json);
         }
         return ctx;
+    }
+
+    private static void SaveStorageState(BrowserContext ctx, string? storageStatePath)
+    {
+        if (string.IsNullOrWhiteSpace(storageStatePath)) return;
+        try
+        {
+            var json = ctx.ExportStorageStateJson();
+            File.WriteAllText(storageStatePath, json);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Warning: failed to save storage state to {storageStatePath}: {ex.Message}");
+        }
     }
 
     private static async Task<BrowserPage> LoadPageAsync(BrowserContext ctx, string url, CommonOptions opts)
@@ -541,8 +697,12 @@ internal static class CliCommands
             string.IsNullOrWhiteSpace(l.Text) ? l.Href : $"{l.Text}\t{l.Href}"));
     }
 
-    private static string FormatSnapshot(BrowserPage page, bool json, bool interactive)
+    private static string FormatSnapshot(BrowserPage page, bool json, bool interactive, bool diff)
     {
+        if (diff)
+        {
+            return page.GetAccessibilitySnapshotDiff(interactive);
+        }
         var snap = page.GetAccessibilitySnapshot(interactive);
         return json ? snap.Json : snap.TextTree;
     }
@@ -566,7 +726,7 @@ internal static class CliCommands
         {
             node.WriteTo(writer);
         }
-        return System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     private static JsonNode? JsValueToJsonNode(JsValue val, HashSet<JsObject> visited)
@@ -629,20 +789,31 @@ internal static class CliCommands
 
             Commands:
               fetch <url>       Fetch a page [--html|--text|--markdown|--links|--snapshot]
-                                [--js|--no-js] [--viewport WxH] [--header "K: V"]
-                                [--timeout ms] [-o file]
-              markdown <url>    Convert a page to GitHub-Flavored Markdown
+                                [--main-only] [--diff] [--js|--no-js] [--viewport WxH]
+                                [--header "K: V"] [--timeout ms] [-o file]
+              markdown <url>    Convert a page to GitHub-Flavored Markdown [--main-only]
               html <url>        Output page HTML
               text <url>        Output visible page text
               links <url>       Extract links [--json]
-              snapshot <url>    Capture accessibility tree [--json] [--interactive]
+              snapshot <url>    Capture accessibility tree [--json] [--interactive] [--diff]
               extract <url>     Structured JSON extraction --spec <json-or-@file>
               eval <url> <js>   Evaluate JavaScript expression on page
               screenshot <url>  Render page to PNG [-o out.png] [--full-page] [--viewport WxH]
               pdf <url>         Render page to PDF [-o out.pdf] [--viewport WxH]
               serve             Start protocol servers [--cdp] [--webdriver]
                                 [--port 9222] [--wd-port 4444] [--host 127.0.0.1]
-              mcp               Run MCP server over stdio [--viewport WxH] [--no-js]
+                                (default --no-file-urls; pass --allow-file-urls to enable)
+              mcp               Run MCP server over stdio or HTTP
+                                [--http] [--port 3000] [--host 127.0.0.1] [--viewport WxH] [--no-js]
+                                (default --no-file-urls; pass --allow-file-urls to enable)
+
+            Security & State Options:
+              --storage-state <file>   Load cookies/localStorage on start and save on exit
+              --proxy <url>            Route HTTP(S) traffic through a proxy server
+              --block-private-ips      Block requests to loopback, RFC1918, and link-local IPs
+              --allow-file-urls        Allow file:// URL access (default off for serve/mcp)
+              --no-file-urls           Disable file:// URL access
+              --block-resources <csv>  Block resource types (e.g. image,stylesheet,script,font,media)
 
             Global options:
               --version, -v     Print version

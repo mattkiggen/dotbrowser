@@ -2,18 +2,19 @@
 
 Zero-dependency, NativeAOT headless browser written in pure C# (.NET 11).
 
-Includes an HTML5 parser, CSS selector/cascade engine, layout engine, software rasterizer, PNG encoder, PDF 1.4 writer, embedded ES6+ JavaScript engine (`DotJS`), Markdown & accessibility tree extraction, plus Chrome DevTools Protocol (CDP), W3C WebDriver, and MCP servers.
+Includes an HTML5 parser, CSS engine (selectors, cascade, `calc()`, Grid, `position`, `z-index`, `float`, `box-shadow`, `linear-gradient`), layout engine, software rasterizer, pure-C# image decoders (PNG/BMP/JPEG/SVG), PDF 1.4 writer with embedded images, embedded ES6+ JavaScript engine (`DotJS` with `async`/`await`, timers, Web APIs, observers, persistent storage), Markdown/readability & diffable accessibility extraction, plus Chrome DevTools Protocol (CDP), W3C WebDriver, and MCP (stdio + Streamable HTTP) servers.
 
 ## CLI
 
 ```bash
 # Fetch & convert
-dotbrowser fetch https://example.com --markdown
-dotbrowser markdown https://example.com -o page.md
+dotbrowser fetch https://example.com --markdown --main-only
+dotbrowser markdown https://example.com --main-only -o page.md
 dotbrowser html https://example.com --no-js
 dotbrowser text https://example.com
 dotbrowser links https://example.com --json
 dotbrowser snapshot https://example.com --interactive
+dotbrowser snapshot https://example.com --diff
 
 # Structured extraction & JS eval
 dotbrowser extract https://example.com --spec '{"title":"h1","links":{"selector":"a","all":true,"attr":"href"}}'
@@ -26,13 +27,21 @@ dotbrowser pdf https://example.com -o out.pdf --viewport 1280x720
 # Protocol servers
 dotbrowser serve --cdp --webdriver --port 9222 --wd-port 4444 --host 127.0.0.1
 dotbrowser mcp --viewport 1280x720
+dotbrowser mcp --http --port 3000 --host 127.0.0.1
 ```
 
-Common flags: `--js`, `--no-js`, `--viewport WxH`, `--header "K: V"`, `--timeout ms`, `-o file`.
+### Flags
+
+- Common: `--js`, `--no-js`, `--viewport WxH`, `--header "K: V"`, `--timeout ms`, `-o file`
+- Extraction: `--main-only` (on `markdown`/`fetch`), `--diff` (on `snapshot`), `--interactive`, `--json`
+- Storage state: `--storage-state state.json` (Playwright-compatible cookies + per-origin `localStorage`; loaded on start and saved on exit)
+- Security & network hardening:
+  - `--proxy http://127.0.0.1:8080`
+  - `--block-private-ips` (blocks loopback, RFC1918, and link-local/metadata IPs including after redirects)
+  - `--allow-file-urls` / `--no-file-urls` (`serve` and `mcp` default to `--no-file-urls`; direct CLI fetch defaults to allowing `file://`)
+  - `--block-resources image,stylesheet,font` (`image`, `stylesheet`, `script`, `font`, `media`)
 
 ## CDP (Playwright / Puppeteer)
-
-Start the CDP server:
 
 ```bash
 dotbrowser serve --cdp --port 9222
@@ -40,7 +49,7 @@ dotbrowser serve --cdp --port 9222
 
 Discovery endpoints: `/json/version`, `/json/list`, `/json/new`, `/json/close/{id}`, `/json/activate/{id}`, `/json/protocol`.
 
-Connect with Playwright:
+Supports isolated browser contexts (`Target.createBrowserContext`, `disposeBrowserContext`, `getBrowserContexts`), `Runtime` `RemoteObject` handles (`executionContextCreated`, `getProperties`, `callFunctionOn` with `objectId`, `releaseObject`, `releaseObjectGroup`), `DOM` node resolution (`resolveNode`, `requestNode`, `describeNode`, `scrollIntoViewIfNeeded`, `setNodeValue`, `removeNode`), `Page` lifecycle events (`frameAttached`, `frameStartedLoading`, `frameNavigated`, `lifecycleEvent`, `frameStoppedLoading`), and request interception (`Fetch.enable`, `requestPaused`, `continueRequest`, `failRequest`, `fulfillRequest`).
 
 ```js
 import { chromium } from 'playwright';
@@ -51,8 +60,6 @@ console.log(await page.title());
 ```
 
 ## WebDriver (Selenium)
-
-Start the W3C WebDriver server:
 
 ```bash
 dotbrowser serve --webdriver --wd-port 4444
@@ -69,7 +76,7 @@ driver.quit()
 
 ## MCP Server (AI Agents)
 
-Add to your MCP client config:
+### Stdio Mode
 
 ```json
 {
@@ -82,7 +89,18 @@ Add to your MCP client config:
 }
 ```
 
-Exposed tools (18): `browser_navigate`, `browser_snapshot`, `browser_markdown`, `browser_html`, `browser_text`, `browser_links`, `browser_click`, `browser_fill`, `browser_select`, `browser_eval`, `browser_screenshot`, `browser_pdf`, `browser_extract`, `browser_back`, `browser_forward`, `browser_reload`, `browser_tabs`, `browser_console`.
+### Streamable HTTP Mode
+
+```bash
+dotbrowser mcp --http --port 3000 --host 127.0.0.1
+```
+
+- `POST /mcp`: JSON-RPC 2.0 endpoint
+- `GET /health`: health check (`status`, `name`, `version`, `tools`)
+
+### Exposed Tools (25)
+
+`browser_navigate`, `browser_snapshot` (supports `interactive`, `diff`), `browser_markdown` (supports `mainOnly`), `browser_html`, `browser_text`, `browser_links`, `browser_click`, `browser_fill`, `browser_select`, `browser_eval`, `browser_screenshot`, `browser_pdf`, `browser_extract`, `browser_back`, `browser_forward`, `browser_reload`, `browser_tabs`, `browser_console`, `browser_wait`, `browser_press_key`, `browser_hover`, `browser_scroll`, `browser_cookies`, `browser_network`, `browser_set_viewport`.
 
 ## Build & NativeAOT Publish
 
@@ -96,7 +114,7 @@ Output binary: `src/DotBrowser/bin/Release/net11.0/osx-arm64/publish/dotbrowser`
 
 ## Architecture
 
-- `src/DotBrowser.Core`: DOM, CSS, Layout, Rendering (PNG/PDF), JavaScript (`DotJS`), Extraction, Network, Browser. Zero NuGet packages.
-- `src/DotBrowser.Protocols`: Raw HTTP/1.1 + RFC 6455 WebSocket, CDP, W3C WebDriver, MCP stdio server. Zero NuGet packages.
+- `src/DotBrowser.Core`: DOM, CSS, Layout, Rendering (ImageDecoder/PNG/PDF), JavaScript (`DotJS`), Extraction, Network, Browser. Zero NuGet packages.
+- `src/DotBrowser.Protocols`: Raw HTTP/1.1 + RFC 6455 WebSocket, CDP, W3C WebDriver, MCP stdio & HTTP server. Zero NuGet packages.
 - `src/DotBrowser`: CLI executable (NativeAOT).
 - `tests/DotBrowser.Tests`: xUnit test suite.

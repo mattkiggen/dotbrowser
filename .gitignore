@@ -491,3 +491,6 @@ $RECYCLE.BIN/
 # and the test runner GdUnit4's adapter writes as the tests run.
 .godot/
 gdunit4_testadapter_v5/
+
+Library/
+examples/bun-demo/output/

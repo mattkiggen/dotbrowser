@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -70,6 +71,23 @@ public sealed record NetworkLogEntry(
     DateTimeOffset Timestamp,
     string? Error = null);
 
+public sealed record InterceptedRequest(
+    string RequestId,
+    string Url,
+    string Method,
+    string ResourceType,
+    IReadOnlyDictionary<string, string> Headers,
+    string? PostData);
+
+public sealed record InterceptedResponse(
+    bool Fail,
+    string? ErrorReason,
+    int StatusCode,
+    string? StatusText,
+    IReadOnlyDictionary<string, string>? Headers,
+    byte[]? Body,
+    string? OverrideUrl = null);
+
 public sealed class BrowserNetworkClient : IDisposable
 {
     public const string DefaultUserAgent =
@@ -81,9 +99,17 @@ public sealed class BrowserNetworkClient : IDisposable
     private readonly Dictionary<string, string> _extraHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NetworkLogEntry> _logs = [];
     private string _userAgent;
+    private int _maxRedirects;
+    private long _nextRequestId;
     private bool _disposed;
 
     public CookieStore Cookies { get; }
+    public bool AllowFileUrls { get; set; } = true;
+    public bool BlockPrivateIps { get; set; }
+    public long MaxResponseBytes { get; set; } = 20 * 1024 * 1024;
+    public string? ProxyUrl { get; }
+    public HashSet<string> BlockedResourceTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Func<InterceptedRequest, CancellationToken, Task<InterceptedResponse?>>? RequestInterceptor { get; set; }
 
     public string UserAgent
     {
@@ -105,8 +131,8 @@ public sealed class BrowserNetworkClient : IDisposable
 
     public int MaxRedirects
     {
-        get => _handler.MaxAutomaticRedirections;
-        set => _handler.MaxAutomaticRedirections = Math.Max(1, value);
+        get => _maxRedirects;
+        set => _maxRedirects = Math.Max(0, value);
     }
 
     public IReadOnlyDictionary<string, string> ExtraHeaders
@@ -135,21 +161,48 @@ public sealed class BrowserNetworkClient : IDisposable
         CookieStore? cookieStore = null,
         TimeSpan? timeout = null,
         string? userAgent = null,
-        int maxRedirects = 20)
+        int maxRedirects = 20,
+        string? proxyUrl = null,
+        bool allowFileUrls = true,
+        bool blockPrivateIps = false,
+        long maxResponseBytes = 20 * 1024 * 1024,
+        IEnumerable<string>? blockedResourceTypes = null)
     {
         Cookies = cookieStore ?? new CookieStore();
         _userAgent = string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent;
+        _maxRedirects = Math.Max(0, maxRedirects);
+        ProxyUrl = string.IsNullOrWhiteSpace(proxyUrl) ? null : proxyUrl.Trim();
+        AllowFileUrls = allowFileUrls;
+        BlockPrivateIps = blockPrivateIps;
+        MaxResponseBytes = Math.Max(1, maxResponseBytes);
+
+        if (blockedResourceTypes is not null)
+        {
+            foreach (var rt in blockedResourceTypes)
+            {
+                if (!string.IsNullOrWhiteSpace(rt))
+                {
+                    BlockedResourceTypes.Add(rt.Trim());
+                }
+            }
+        }
 
         _handler = new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
             CookieContainer = Cookies.Container,
             UseCookies = true,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = Math.Max(1, maxRedirects),
+            // Manual redirect loop enforces BlockPrivateIps and interceptor on every hop.
+            AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             ConnectTimeout = TimeSpan.FromSeconds(15),
         };
+
+        if (!string.IsNullOrWhiteSpace(ProxyUrl))
+        {
+            _handler.UseProxy = true;
+            _handler.Proxy = new WebProxy(ProxyUrl);
+        }
 
         _httpClient = new HttpClient(_handler, disposeHandler: true)
         {
@@ -209,14 +262,18 @@ public sealed class BrowserNetworkClient : IDisposable
         }
     }
 
+    public bool IsResourceTypeBlocked(string? resourceType) =>
+        !string.IsNullOrWhiteSpace(resourceType) && BlockedResourceTypes.Contains(resourceType.Trim());
+
     public NetworkResponse FetchSync(
         string url,
         string method = "GET",
         IReadOnlyDictionary<string, string>? headers = null,
         byte[]? body = null,
-        string? contentType = null)
+        string? contentType = null,
+        string resourceType = "other")
     {
-        return FetchAsync(url, method, headers, body, contentType, CancellationToken.None)
+        return FetchAsync(url, method, headers, body, contentType, CancellationToken.None, resourceType)
             .GetAwaiter()
             .GetResult();
     }
@@ -227,12 +284,91 @@ public sealed class BrowserNetworkClient : IDisposable
         IReadOnlyDictionary<string, string>? headers = null,
         byte[]? body = null,
         string? contentType = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string resourceType = "other")
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var normalizedUrl = string.IsNullOrWhiteSpace(url) ? "about:blank" : url.Trim();
         var normalizedMethod = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
         var sw = Stopwatch.StartNew();
+
+        if (IsResourceTypeBlocked(resourceType))
+        {
+            sw.Stop();
+            var blockedResponse = new NetworkResponse(
+                normalizedUrl,
+                0,
+                "Blocked",
+                string.Empty,
+                string.Empty,
+                [],
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                sw.Elapsed);
+            RecordLog(normalizedUrl, normalizedMethod, 0, string.Empty, 0, sw.Elapsed, $"Blocked resource type: {resourceType}");
+            return blockedResponse;
+        }
+
+        // Run CDP/custom request interceptor if registered.
+        var interceptor = RequestInterceptor;
+        if (interceptor is not null)
+        {
+            var mergedHeaders = BuildMergedRequestHeaders(headers, contentType);
+            string? postData = body is { Length: > 0 } ? Encoding.UTF8.GetString(body) : null;
+            var requestId = $"req-{Interlocked.Increment(ref _nextRequestId)}";
+            var interceptedReq = new InterceptedRequest(
+                requestId,
+                normalizedUrl,
+                normalizedMethod,
+                resourceType,
+                mergedHeaders,
+                postData);
+
+            var interceptedResp = await interceptor(interceptedReq, cancellationToken).ConfigureAwait(false);
+            if (interceptedResp is not null)
+            {
+                if (interceptedResp.Fail)
+                {
+                    sw.Stop();
+                    var err = interceptedResp.ErrorReason ?? "Request aborted by interceptor.";
+                    RecordLog(normalizedUrl, normalizedMethod, 0, string.Empty, 0, sw.Elapsed, err);
+                    throw new HttpRequestException(err);
+                }
+
+                if (!string.IsNullOrWhiteSpace(interceptedResp.OverrideUrl))
+                {
+                    normalizedUrl = interceptedResp.OverrideUrl;
+                }
+                else
+                {
+                    sw.Stop();
+                    var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (interceptedResp.Headers is not null)
+                    {
+                        foreach (var (k, v) in interceptedResp.Headers)
+                        {
+                            respHeaders[k] = v;
+                        }
+                    }
+
+                    var (mediaType, charset) = ParseContentTypeHeader(respHeaders, normalizedUrl);
+                    var respBody = interceptedResp.Body ?? [];
+                    var statusCode = interceptedResp.StatusCode <= 0 ? 200 : interceptedResp.StatusCode;
+                    var statusText = string.IsNullOrWhiteSpace(interceptedResp.StatusText) ? "OK" : interceptedResp.StatusText;
+
+                    var fulfilled = new NetworkResponse(
+                        normalizedUrl,
+                        statusCode,
+                        statusText,
+                        mediaType,
+                        charset,
+                        respBody,
+                        respHeaders,
+                        sw.Elapsed);
+                    RecordLog(normalizedUrl, normalizedMethod, statusCode, mediaType, respBody.Length, sw.Elapsed);
+                    return fulfilled;
+                }
+            }
+        }
 
         if (normalizedUrl.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
         {
@@ -262,12 +398,20 @@ public sealed class BrowserNetworkClient : IDisposable
 
         if (normalizedUrl.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
+            if (!AllowFileUrls)
+            {
+                sw.Stop();
+                const string msg = "file:// URLs are disabled by security policy.";
+                RecordLog(normalizedUrl, normalizedMethod, 403, "text/plain", msg.Length, sw.Elapsed, msg);
+                throw new UnauthorizedAccessException(msg);
+            }
+
             var fileResponse = HandleFileUrl(normalizedUrl, sw);
             RecordLog(normalizedUrl, normalizedMethod, fileResponse.StatusCode, fileResponse.ContentType, fileResponse.Body.Length, fileResponse.Duration);
             return fileResponse;
         }
 
-        if (!Uri.TryCreate(normalizedUrl, UriKind.Absolute, out var uri))
+        if (!Uri.TryCreate(normalizedUrl, UriKind.Absolute, out var currentUri))
         {
             sw.Stop();
             var err = $"Invalid URL: {normalizedUrl}";
@@ -275,112 +419,357 @@ public sealed class BrowserNetworkClient : IDisposable
             throw new ArgumentException(err, nameof(url));
         }
 
-        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+        if (currentUri.Scheme != Uri.UriSchemeHttp && currentUri.Scheme != Uri.UriSchemeHttps)
         {
             sw.Stop();
-            var err = $"Unsupported URL scheme: {uri.Scheme}";
+            var err = $"Unsupported URL scheme: {currentUri.Scheme}";
             RecordLog(normalizedUrl, normalizedMethod, 0, string.Empty, 0, sw.Elapsed, err);
             throw new NotSupportedException(err);
         }
 
-        using var request = new HttpRequestMessage(new HttpMethod(normalizedMethod), uri);
+        var currentMethod = normalizedMethod;
+        var currentBody = body;
+        var currentContentType = contentType;
+        var redirectCount = 0;
 
-        string userAgent;
-        Dictionary<string, string> extraCopy;
+        while (true)
+        {
+            if (BlockPrivateIps)
+            {
+                try
+                {
+                    await ValidatePublicHostAsync(currentUri, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    RecordLog(currentUri.AbsoluteUri, currentMethod, 0, string.Empty, 0, sw.Elapsed, ex.Message);
+                    throw;
+                }
+            }
+
+            using var request = new HttpRequestMessage(new HttpMethod(currentMethod), currentUri);
+
+            string userAgent;
+            Dictionary<string, string> extraCopy;
+            lock (_lock)
+            {
+                userAgent = _userAgent;
+                extraCopy = new Dictionary<string, string>(_extraHeaders, StringComparer.OrdinalIgnoreCase);
+            }
+
+            if (!string.IsNullOrWhiteSpace(userAgent))
+            {
+                request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+            }
+
+            request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+
+            foreach (var (key, value) in extraCopy)
+            {
+                ApplyRequestHeader(request, key, value);
+            }
+
+            if (headers is not null)
+            {
+                foreach (var (key, value) in headers)
+                {
+                    ApplyRequestHeader(request, key, value);
+                }
+            }
+
+            if (currentBody is not null && (currentBody.Length > 0 || currentMethod is "POST" or "PUT" or "PATCH"))
+            {
+                var content = new ByteArrayContent(currentBody);
+                if (!string.IsNullOrWhiteSpace(currentContentType))
+                {
+                    if (MediaTypeHeaderValue.TryParse(currentContentType, out var parsedMediaType))
+                    {
+                        content.Headers.ContentType = parsedMediaType;
+                    }
+                    else
+                    {
+                        content.Headers.TryAddWithoutValidation("Content-Type", currentContentType);
+                    }
+                }
+                request.Content = content;
+            }
+
+            HttpResponseMessage httpResponse;
+            try
+            {
+                httpResponse = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                sw.Stop();
+                RecordLog(currentUri.AbsoluteUri, currentMethod, 0, string.Empty, 0, sw.Elapsed, ex.Message);
+                throw;
+            }
+
+            using (httpResponse)
+            {
+                var statusCode = (int)httpResponse.StatusCode;
+                if (statusCode is 301 or 302 or 303 or 307 or 308 &&
+                    httpResponse.Headers.Location is { } location &&
+                    redirectCount < _maxRedirects)
+                {
+                    redirectCount++;
+                    var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+
+                    if (nextUri.Scheme != Uri.UriSchemeHttp && nextUri.Scheme != Uri.UriSchemeHttps)
+                    {
+                        sw.Stop();
+                        var err = $"Blocked redirect to unsupported scheme: {nextUri.Scheme}";
+                        RecordLog(nextUri.AbsoluteUri, currentMethod, statusCode, string.Empty, 0, sw.Elapsed, err);
+                        throw new NotSupportedException(err);
+                    }
+
+                    if (statusCode == 303 ||
+                        ((statusCode is 301 or 302) && currentMethod == "POST"))
+                    {
+                        currentMethod = "GET";
+                        currentBody = null;
+                        currentContentType = null;
+                    }
+
+                    RecordLog(currentUri.AbsoluteUri, normalizedMethod, statusCode, string.Empty, 0, sw.Elapsed);
+                    currentUri = nextUri;
+                    continue;
+                }
+
+                byte[] responseBytes;
+                try
+                {
+                    responseBytes = await ReadBodyBoundedAsync(httpResponse.Content, MaxResponseBytes, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
+                {
+                    sw.Stop();
+                    RecordLog(currentUri.AbsoluteUri, currentMethod, statusCode, string.Empty, 0, sw.Elapsed, ex.Message);
+                    throw;
+                }
+
+                sw.Stop();
+                var finalUrl = httpResponse.RequestMessage?.RequestUri?.ToString() ?? currentUri.AbsoluteUri;
+                var responseHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var header in httpResponse.Headers)
+                {
+                    responseHeaders[header.Key] = string.Join(", ", header.Value);
+                }
+
+                foreach (var header in httpResponse.Content.Headers)
+                {
+                    responseHeaders[header.Key] = string.Join(", ", header.Value);
+                }
+
+                var mediaType = httpResponse.Content.Headers.ContentType?.MediaType ?? string.Empty;
+                var charset = httpResponse.Content.Headers.ContentType?.CharSet ?? string.Empty;
+
+                if (string.IsNullOrEmpty(mediaType))
+                {
+                    mediaType = InferContentTypeFromPath(finalUrl);
+                }
+
+                var statusText = httpResponse.ReasonPhrase ?? httpResponse.StatusCode.ToString();
+
+                var networkResponse = new NetworkResponse(
+                    finalUrl,
+                    statusCode,
+                    statusText,
+                    mediaType,
+                    charset,
+                    responseBytes,
+                    responseHeaders,
+                    sw.Elapsed);
+
+                RecordLog(finalUrl, currentMethod, statusCode, mediaType, responseBytes.Length, sw.Elapsed);
+                return networkResponse;
+            }
+        }
+    }
+
+    private static async Task<byte[]> ReadBodyBoundedAsync(
+        HttpContent content,
+        long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is { } declared && declared > maxBytes)
+        {
+            throw new HttpRequestException($"Response size ({declared} bytes) exceeds maximum allowed ({maxBytes} bytes).");
+        }
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buffer = new byte[16384];
+        long total = 0;
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new HttpRequestException($"Response exceeded maximum allowed size of {maxBytes} bytes.");
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return ms.ToArray();
+    }
+
+    private static async Task ValidatePublicHostAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        var host = uri.DnsSafeHost;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            throw new HttpRequestException("Blocked request to empty host.");
+        }
+
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new HttpRequestException($"Blocked request to loopback host '{host}'.");
+        }
+
+        if (IPAddress.TryParse(host, out var literalIp))
+        {
+            if (IsPrivateOrReservedIp(literalIp))
+            {
+                throw new HttpRequestException($"Blocked request to private/reserved IP address {literalIp}.");
+            }
+            return;
+        }
+
+        IPAddress[] addresses;
+        try
+        {
+            addresses = await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ArgumentException)
+        {
+            throw new HttpRequestException($"Failed to resolve host '{host}': {ex.Message}", ex);
+        }
+
+        foreach (var addr in addresses)
+        {
+            if (IsPrivateOrReservedIp(addr))
+            {
+                throw new HttpRequestException($"Blocked request to private/reserved IP address {addr} for host '{host}'.");
+            }
+        }
+    }
+
+    public static bool IsPrivateOrReservedIp(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(address))
+        {
+            return true;
+        }
+
+        if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            Span<byte> b = stackalloc byte[4];
+            if (!address.TryWriteBytes(b, out _))
+            {
+                return true;
+            }
+
+            if (b[0] == 0) return true; // 0.0.0.0/8
+            if (b[0] == 10) return true; // 10.0.0.0/8
+            if (b[0] == 127) return true; // 127.0.0.0/8
+            if (b[0] == 169 && b[1] == 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+            if (b[0] == 172 && b[1] is >= 16 and <= 31) return true; // 172.16.0.0/12
+            if (b[0] == 192 && b[1] == 168) return true; // 192.168.0.0/16
+            if (b[0] == 100 && b[1] is >= 64 and <= 127) return true; // 100.64.0.0/10 (CGNAT)
+            return false;
+        }
+
+        if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            if (address.Equals(IPAddress.IPv6None) || address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.IPv6Loopback))
+            {
+                return true;
+            }
+
+            Span<byte> b = stackalloc byte[16];
+            if (!address.TryWriteBytes(b, out _))
+            {
+                return true;
+            }
+
+            if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 (unique local)
+            if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // fe80::/10 (link-local)
+            return false;
+        }
+
+        return false;
+    }
+
+    private Dictionary<string, string> BuildMergedRequestHeaders(
+        IReadOnlyDictionary<string, string>? headers,
+        string? contentType)
+    {
+        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         lock (_lock)
         {
-            userAgent = _userAgent;
-            extraCopy = new Dictionary<string, string>(_extraHeaders, StringComparer.OrdinalIgnoreCase);
-        }
-
-        if (!string.IsNullOrWhiteSpace(userAgent))
-        {
-            request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
-        }
-
-        request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-
-        foreach (var (key, value) in extraCopy)
-        {
-            ApplyRequestHeader(request, key, value);
+            if (!string.IsNullOrWhiteSpace(_userAgent))
+            {
+                merged["User-Agent"] = _userAgent;
+            }
+            foreach (var (k, v) in _extraHeaders)
+            {
+                merged[k] = v;
+            }
         }
 
         if (headers is not null)
         {
-            foreach (var (key, value) in headers)
+            foreach (var (k, v) in headers)
             {
-                ApplyRequestHeader(request, key, value);
+                merged[k] = v;
             }
         }
 
-        if (body is not null && (body.Length > 0 || normalizedMethod is "POST" or "PUT" or "PATCH"))
+        if (!string.IsNullOrWhiteSpace(contentType) && !merged.ContainsKey("Content-Type"))
         {
-            var content = new ByteArrayContent(body);
-            if (!string.IsNullOrWhiteSpace(contentType))
-            {
-                if (MediaTypeHeaderValue.TryParse(contentType, out var parsedMediaType))
-                {
-                    content.Headers.ContentType = parsedMediaType;
-                }
-                else
-                {
-                    content.Headers.TryAddWithoutValidation("Content-Type", contentType);
-                }
-            }
-            request.Content = content;
+            merged["Content-Type"] = contentType;
         }
 
-        try
+        return merged;
+    }
+
+    private static (string MediaType, string Charset) ParseContentTypeHeader(
+        IReadOnlyDictionary<string, string> headers,
+        string url)
+    {
+        if (headers.TryGetValue("content-type", out var raw) && !string.IsNullOrWhiteSpace(raw))
         {
-            using var httpResponse = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken)
-                .ConfigureAwait(false);
-            var responseBytes = await httpResponse.Content.ReadAsByteArrayAsync(cancellationToken)
-                .ConfigureAwait(false);
-            sw.Stop();
-
-            var finalUrl = httpResponse.RequestMessage?.RequestUri?.ToString() ?? normalizedUrl;
-            var responseHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var header in httpResponse.Headers)
+            if (MediaTypeHeaderValue.TryParse(raw, out var parsed))
             {
-                responseHeaders[header.Key] = string.Join(", ", header.Value);
+                return (parsed.MediaType ?? string.Empty, parsed.CharSet ?? "utf-8");
             }
 
-            foreach (var header in httpResponse.Content.Headers)
-            {
-                responseHeaders[header.Key] = string.Join(", ", header.Value);
-            }
-
-            var mediaType = httpResponse.Content.Headers.ContentType?.MediaType ?? string.Empty;
-            var charset = httpResponse.Content.Headers.ContentType?.CharSet ?? string.Empty;
-
-            if (string.IsNullOrEmpty(mediaType))
-            {
-                mediaType = InferContentTypeFromPath(finalUrl);
-            }
-
-            var statusCode = (int)httpResponse.StatusCode;
-            var statusText = httpResponse.ReasonPhrase ?? httpResponse.StatusCode.ToString();
-
-            var networkResponse = new NetworkResponse(
-                finalUrl,
-                statusCode,
-                statusText,
-                mediaType,
-                charset,
-                responseBytes,
-                responseHeaders,
-                sw.Elapsed);
-
-            RecordLog(finalUrl, normalizedMethod, statusCode, mediaType, responseBytes.Length, sw.Elapsed);
-            return networkResponse;
+            var semi = raw.IndexOf(';');
+            var media = (semi >= 0 ? raw[..semi] : raw).Trim();
+            return (media, "utf-8");
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-        {
-            sw.Stop();
-            RecordLog(normalizedUrl, normalizedMethod, 0, string.Empty, 0, sw.Elapsed, ex.Message);
-            throw;
-        }
+
+        return (InferContentTypeFromPath(url), "utf-8");
     }
 
     public static string ResolveUrl(string? baseUrl, string? relativeUrl)
@@ -453,6 +842,7 @@ public sealed class BrowserNetworkClient : IDisposable
             ".png" => "image/png",
             ".jpg" or ".jpeg" => "image/jpeg",
             ".gif" => "image/gif",
+            ".bmp" => "image/bmp",
             ".webp" => "image/webp",
             ".ico" => "image/x-icon",
             ".pdf" => "application/pdf",
@@ -551,7 +941,7 @@ public sealed class BrowserNetworkClient : IDisposable
             sw.Elapsed);
     }
 
-    private static NetworkResponse HandleFileUrl(string fileUrl, Stopwatch sw)
+    private NetworkResponse HandleFileUrl(string fileUrl, Stopwatch sw)
     {
         if (!Uri.TryCreate(fileUrl, UriKind.Absolute, out var uri))
         {
@@ -584,6 +974,21 @@ public sealed class BrowserNetworkClient : IDisposable
 
         try
         {
+            var info = new FileInfo(localPath);
+            if (info.Length > MaxResponseBytes)
+            {
+                sw.Stop();
+                return new NetworkResponse(
+                    fileUrl,
+                    413,
+                    "Payload Too Large",
+                    "text/plain",
+                    "utf-8",
+                    Encoding.UTF8.GetBytes($"File size ({info.Length} bytes) exceeds maximum allowed ({MaxResponseBytes} bytes)."),
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    sw.Elapsed);
+            }
+
             var bytes = File.ReadAllBytes(localPath);
             var contentType = InferContentTypeFromPath(localPath);
             var charset = contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase) ||
@@ -597,7 +1002,7 @@ public sealed class BrowserNetworkClient : IDisposable
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["content-type"] = string.IsNullOrEmpty(charset) ? contentType : $"{contentType}; charset={charset}",
-                ["content-length"] = bytes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["content-length"] = bytes.Length.ToString(CultureInfo.InvariantCulture),
             };
 
             return new NetworkResponse(

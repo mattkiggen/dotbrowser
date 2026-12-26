@@ -35,9 +35,11 @@ public static class HtmlParser
         "path", "circle", "rect", "line", "polyline", "polygon", "ellipse", "use", "stop", "animate"
     };
 
-    public static DomDocument Parse(string html, string url = "about:blank")
+    public static DomDocument Parse(string html, string url = "about:blank", int maxNodes = 100_000)
     {
         var doc = new DomDocument(url);
+        var maxNodesEffective = maxNodes > 0 ? maxNodes : 100_000;
+        var nodeCount = 0;
         var tokens = new HtmlTokenizer(html ?? string.Empty).Tokenize();
 
         DomElement? htmlEl = null;
@@ -52,6 +54,7 @@ public static class HtmlParser
             if (htmlEl is null)
             {
                 htmlEl = doc.CreateElement("html");
+                nodeCount++;
                 doc.AppendChildFast(htmlEl);
                 openStack.Add(htmlEl);
             }
@@ -64,6 +67,7 @@ public static class HtmlParser
             {
                 var h = EnsureHtml();
                 headEl = doc.CreateElement("head");
+                nodeCount++;
                 h.AppendChildFast(headEl);
             }
             return headEl;
@@ -78,6 +82,7 @@ public static class HtmlParser
                 // Pop head if still open
                 PopToTag(openStack, "html");
                 bodyEl = doc.CreateElement("body");
+                nodeCount++;
                 h.AppendChildFast(bodyEl);
                 openStack.Add(bodyEl);
                 inBody = true;
@@ -111,7 +116,8 @@ public static class HtmlParser
                 {
                     if (cur.TagName == "head")
                     {
-                        AppendTextToNode(cur, text, doc);
+                        var addedHeadWs = AppendTextToNode(cur, text, doc);
+                        if (addedHeadWs) nodeCount++;
                     }
                     return;
                 }
@@ -130,22 +136,35 @@ public static class HtmlParser
                 EnsureBody();
             }
 
-            AppendTextToNode(CurrentParent(), text, doc);
+            if (CurrentParent().LastChild is DomText || nodeCount < maxNodesEffective)
+            {
+                if (AppendTextToNode(CurrentParent(), text, doc))
+                {
+                    nodeCount++;
+                }
+            }
         }
 
         foreach (var token in tokens)
         {
+            if (nodeCount >= maxNodesEffective)
+            {
+                break;
+            }
+
             switch (token.Kind)
             {
                 case HtmlTokenKind.Doctype:
                     if (doc.DocumentType is null && doc.DocumentElement is null)
                     {
                         doc.AppendChildFast(doc.CreateDocumentType(token.Name, token.PublicId, token.SystemId));
+                        nodeCount++;
                     }
                     break;
 
                 case HtmlTokenKind.Comment:
                     CurrentParent().AppendChildFast(doc.CreateComment(token.Text));
+                    nodeCount++;
                     break;
 
                 case HtmlTokenKind.Text:
@@ -167,6 +186,7 @@ public static class HtmlParser
                         {
                             var h = EnsureHtml();
                             headEl = doc.CreateElement("head");
+                            nodeCount++;
                             MergeAttributes(headEl, token.Attributes);
                             h.AppendChildFast(headEl);
                             openStack.Add(headEl);
@@ -184,6 +204,7 @@ public static class HtmlParser
                             EnsureHead();
                             PopToTag(openStack, "html");
                             bodyEl = doc.CreateElement("body");
+                            nodeCount++;
                             MergeAttributes(bodyEl, token.Attributes);
                             EnsureHtml().AppendChildFast(bodyEl);
                             openStack.Add(bodyEl);
@@ -200,11 +221,16 @@ public static class HtmlParser
                     if (!inBody && !seenHeadClose && HeadElements.Contains(tag))
                     {
                         var h = EnsureHead();
+                        if (nodeCount >= maxNodesEffective)
+                        {
+                            break;
+                        }
                         if (!openStack.Contains(h))
                         {
                             openStack.Add(h);
                         }
                         var el = CreateElement(doc, tag, token.Attributes);
+                        nodeCount++;
                         h.AppendChildFast(el);
                         if (!VoidElements.Contains(tag) && !token.SelfClosing)
                         {
@@ -217,12 +243,17 @@ public static class HtmlParser
                     if (!inBody)
                     {
                         EnsureBody();
+                        if (nodeCount >= maxNodesEffective)
+                        {
+                            break;
+                        }
                     }
 
                     // Implicit auto-closing rules
                     ApplyImplicitCloses(openStack, tag);
 
                     var element = CreateElement(doc, tag, token.Attributes);
+                    nodeCount++;
                     CurrentParent().AppendChildFast(element);
 
                     var inSvgOrMath = IsInsideForeign(openStack);
@@ -263,7 +294,11 @@ public static class HtmlParser
                         {
                             EnsureBody();
                         }
-                        CurrentParent().AppendChildFast(doc.CreateElement("p"));
+                        if (nodeCount < maxNodesEffective)
+                        {
+                            CurrentParent().AppendChildFast(doc.CreateElement("p"));
+                            nodeCount++;
+                        }
                         break;
                     }
                     if (tag == "br")
@@ -273,7 +308,11 @@ public static class HtmlParser
                         {
                             EnsureBody();
                         }
-                        CurrentParent().AppendChildFast(doc.CreateElement("br"));
+                        if (nodeCount < maxNodesEffective)
+                        {
+                            CurrentParent().AppendChildFast(doc.CreateElement("br"));
+                            nodeCount++;
+                        }
                         break;
                     }
 
@@ -608,16 +647,15 @@ public static class HtmlParser
         }
     }
 
-    private static void AppendTextToNode(DomNode parent, string text, DomDocument owner)
+    private static bool AppendTextToNode(DomNode parent, string text, DomDocument owner)
     {
         if (parent.LastChild is DomText existing)
         {
             existing.Data += text;
+            return false;
         }
-        else
-        {
-            parent.AppendChildFast(owner.CreateTextNode(text));
-        }
+        parent.AppendChildFast(owner.CreateTextNode(text));
+        return true;
     }
 
     private static bool IsAllWhitespace(string text)

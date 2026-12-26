@@ -274,6 +274,119 @@ internal sealed class JsDatasetObject : JsObject
     }
 }
 
+internal sealed class JsComputedStyleObject : JsObject
+{
+    private readonly DomElement _element;
+    private readonly JsHostCallbacks _callbacks;
+
+    public JsComputedStyleObject(DomElement element, JsHostCallbacks callbacks, JsObject? prototype)
+        : base(prototype)
+    {
+        _element = element;
+        _callbacks = callbacks;
+        ClassName = "CSSStyleDeclaration";
+
+        DefineMethod("getPropertyValue", (rt, _, args) =>
+        {
+            if (args.Length == 0) return JsValue.EmptyString;
+            var name = rt.ToJsString(args[0]).Trim();
+            return JsValue.FromString(LookupProperty(name));
+        });
+    }
+
+    public override JsValue GetProperty(string key, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        if (Properties.ContainsKey(key) || (Prototype?.HasProperty(key) ?? false))
+        {
+            return base.GetProperty(key, runtime, receiver);
+        }
+
+        return JsValue.FromString(LookupProperty(CamelToKebab(key)));
+    }
+
+    private string LookupProperty(string kebabName)
+    {
+        if (string.IsNullOrEmpty(kebabName)) return string.Empty;
+        if (_callbacks.GetComputedStyleProperty is not null)
+        {
+            var computed = _callbacks.GetComputedStyleProperty(_element, kebabName);
+            if (!string.IsNullOrEmpty(computed)) return computed;
+        }
+
+        var raw = _element.GetAttribute("style");
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            foreach (var decl in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var colon = decl.IndexOf(':');
+                if (colon <= 0) continue;
+                var name = decl[..colon].Trim();
+                if (name.Equals(kebabName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return decl[(colon + 1)..].Trim();
+                }
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string CamelToKebab(string prop)
+    {
+        if (prop.StartsWith("--", StringComparison.Ordinal)) return prop;
+        var sb = new StringBuilder(prop.Length + 4);
+        foreach (var ch in prop)
+        {
+            if (char.IsUpper(ch))
+            {
+                sb.Append('-');
+                sb.Append(char.ToLowerInvariant(ch));
+            }
+            else
+            {
+                sb.Append(ch);
+            }
+        }
+
+        return sb.ToString();
+    }
+}
+
+internal sealed class JsMutationObserverRecord
+{
+    public string Type { get; init; } = string.Empty;
+    public DomNode Target { get; init; } = null!;
+    public List<DomNode> AddedNodes { get; init; } = [];
+    public List<DomNode> RemovedNodes { get; init; } = [];
+    public string? AttributeName { get; init; }
+    public string? OldValue { get; init; }
+}
+
+internal sealed class JsMutationRegistration
+{
+    public DomNode Target { get; init; } = null!;
+    public bool ChildList { get; init; }
+    public bool Attributes { get; init; }
+    public bool CharacterData { get; init; }
+    public bool Subtree { get; init; }
+    public bool AttributeOldValue { get; init; }
+    public bool CharacterDataOldValue { get; init; }
+}
+
+internal sealed class JsMutationObserverHost
+{
+    public JsValue Callback { get; }
+    public JsObject ObserverObject { get; set; } = null!;
+    public List<JsMutationRegistration> Registrations { get; } = [];
+    public List<JsMutationObserverRecord> Queue { get; } = [];
+    public bool FlushScheduled { get; set; }
+
+    public JsMutationObserverHost(JsValue callback)
+    {
+        Callback = callback;
+    }
+}
+
 internal sealed class DomBindingContext
 {
     public JsRuntime Runtime { get; }
@@ -288,7 +401,9 @@ internal sealed class DomBindingContext
     public DomElement? ActiveElement { get; set; }
 
     private readonly Dictionary<DomNode, JsObject> _nodeWrappers = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<DomDocument, JsObject> _iframeWindows = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<object, Dictionary<string, List<JsEventListenerEntry>>> _listeners = new(ReferenceEqualityComparer.Instance);
+    private readonly List<JsMutationObserverHost> _mutationObservers = [];
 
     public DomBindingContext(JsRuntime runtime, DomDocument document, JsHostCallbacks callbacks)
     {
@@ -307,6 +422,162 @@ internal sealed class DomBindingContext
         ConfigureDocumentPrototype();
 
         DocumentWrapper = WrapNode(document);
+    }
+
+    public void RegisterMutationObserver(JsMutationObserverHost host)
+    {
+        if (!_mutationObservers.Contains(host))
+        {
+            _mutationObservers.Add(host);
+        }
+    }
+
+    public void UnregisterMutationObserver(JsMutationObserverHost host)
+    {
+        host.Registrations.Clear();
+        host.Queue.Clear();
+        _mutationObservers.Remove(host);
+    }
+
+    public void NotifyChildListMutation(DomNode target, IReadOnlyList<DomNode>? added = null, IReadOnlyList<DomNode>? removed = null)
+    {
+        Callbacks.OnDomMutated?.Invoke();
+        if (_mutationObservers.Count == 0) return;
+
+        var record = new JsMutationObserverRecord
+        {
+            Type = "childList",
+            Target = target,
+            AddedNodes = added is not null ? [.. added] : [],
+            RemovedNodes = removed is not null ? [.. removed] : [],
+        };
+        EnqueueMutationRecord(target, record);
+    }
+
+    public void NotifyAttributeMutation(DomElement target, string attributeName, string? oldValue)
+    {
+        Callbacks.OnDomMutated?.Invoke();
+        if (_mutationObservers.Count == 0) return;
+
+        var record = new JsMutationObserverRecord
+        {
+            Type = "attributes",
+            Target = target,
+            AttributeName = attributeName,
+            OldValue = oldValue,
+        };
+        EnqueueMutationRecord(target, record);
+    }
+
+    public void NotifyCharacterDataMutation(DomNode target, string? oldValue)
+    {
+        Callbacks.OnDomMutated?.Invoke();
+        if (_mutationObservers.Count == 0) return;
+
+        var record = new JsMutationObserverRecord
+        {
+            Type = "characterData",
+            Target = target,
+            OldValue = oldValue,
+        };
+        EnqueueMutationRecord(target, record);
+    }
+
+    private void EnqueueMutationRecord(DomNode target, JsMutationObserverRecord record)
+    {
+        foreach (var obs in _mutationObservers.ToArray())
+        {
+            var matched = false;
+            foreach (var reg in obs.Registrations)
+            {
+                var typeOk = record.Type switch
+                {
+                    "childList" => reg.ChildList,
+                    "attributes" => reg.Attributes,
+                    "characterData" => reg.CharacterData,
+                    _ => false,
+                };
+                if (!typeOk) continue;
+
+                if (ReferenceEquals(reg.Target, target) || (reg.Subtree && reg.Target.Contains(target)))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched) continue;
+            obs.Queue.Add(record);
+            if (!obs.FlushScheduled)
+            {
+                obs.FlushScheduled = true;
+                var captured = obs;
+                Runtime.EnqueueMicrotask(() =>
+                {
+                    captured.FlushScheduled = false;
+                    if (captured.Queue.Count == 0) return;
+                    var batch = captured.Queue.ToArray();
+                    captured.Queue.Clear();
+                    var jsRecords = BuildMutationRecordsArray(batch);
+                    Runtime.Call(captured.Callback, JsValue.FromObject(captured.ObserverObject), jsRecords, JsValue.FromObject(captured.ObserverObject));
+                });
+            }
+        }
+    }
+
+    public JsValue BuildMutationRecordsArray(IReadOnlyList<JsMutationObserverRecord> records)
+    {
+        var arr = new JsArray(records.Count, Runtime.ArrayPrototype);
+        foreach (var rec in records)
+        {
+            var obj = new JsObject(Runtime.ObjectPrototype) { ClassName = "MutationRecord" };
+            obj.DefineValue("type", JsValue.FromString(rec.Type));
+            obj.DefineValue("target", JsValue.FromObject(WrapNode(rec.Target)));
+            obj.DefineValue("addedNodes", WrapNodeList(rec.AddedNodes));
+            obj.DefineValue("removedNodes", WrapNodeList(rec.RemovedNodes));
+            obj.DefineValue("attributeName", rec.AttributeName is null ? JsValue.Null : JsValue.FromString(rec.AttributeName));
+            obj.DefineValue("oldValue", rec.OldValue is null ? JsValue.Null : JsValue.FromString(rec.OldValue));
+            arr.Items.Add(JsValue.FromObject(obj));
+        }
+
+        return JsValue.FromArray(arr);
+    }
+
+    public JsObject GetOrCreateIframeWindow(DomDocument subDoc)
+    {
+        if (_iframeWindows.TryGetValue(subDoc, out var existing))
+        {
+            return existing;
+        }
+
+        var win = new JsObject(Runtime.ObjectPrototype) { ClassName = "Window" };
+        win.DefineValue("window", JsValue.FromObject(win));
+        win.DefineValue("self", JsValue.FromObject(win));
+        win.DefineValue("document", JsValue.FromObject(WrapNode(subDoc)));
+        win.DefineValue("parent", JsValue.FromObject(Runtime.GlobalObject));
+        win.DefineValue("top", JsValue.FromObject(Runtime.GlobalObject));
+        _iframeWindows[subDoc] = win;
+        return win;
+    }
+
+    public JsObject BuildDomRect(DomElement? el)
+    {
+        double x = 0, y = 0, w = 0, h = 0;
+        if (el is not null && Callbacks.GetBoundingClientRect is not null)
+        {
+            (x, y, w, h) = Callbacks.GetBoundingClientRect(el);
+        }
+
+        var rect = new JsObject(Runtime.ObjectPrototype) { ClassName = "DOMRect" };
+        rect.DefineValue("x", JsValue.FromNumber(x));
+        rect.DefineValue("y", JsValue.FromNumber(y));
+        rect.DefineValue("width", JsValue.FromNumber(w));
+        rect.DefineValue("height", JsValue.FromNumber(h));
+        rect.DefineValue("left", JsValue.FromNumber(x));
+        rect.DefineValue("top", JsValue.FromNumber(y));
+        rect.DefineValue("right", JsValue.FromNumber(x + w));
+        rect.DefineValue("bottom", JsValue.FromNumber(y + h));
+        return rect;
     }
 
     public JsObject WrapNode(DomNode node)
@@ -339,8 +610,8 @@ internal sealed class DomBindingContext
 
         if (node is DomElement el)
         {
-            wrapper.DefineValue("style", JsValue.FromObject(new JsStyleObject(el, Runtime.ObjectPrototype, () => Callbacks.OnDomMutated?.Invoke())));
-            wrapper.DefineValue("dataset", JsValue.FromObject(new JsDatasetObject(el, Runtime.ObjectPrototype, () => Callbacks.OnDomMutated?.Invoke())));
+            wrapper.DefineValue("style", JsValue.FromObject(new JsStyleObject(el, Runtime.ObjectPrototype, () => NotifyAttributeMutation(el, "style", null))));
+            wrapper.DefineValue("dataset", JsValue.FromObject(new JsDatasetObject(el, Runtime.ObjectPrototype, () => NotifyAttributeMutation(el, "data-*", null))));
             wrapper.DefineValue("classList", JsValue.FromObject(CreateClassListObject(el)));
         }
 
@@ -624,8 +895,8 @@ internal sealed class DomBindingContext
             (rt, self, args) =>
             {
                 var val = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
-                if (self.AsObject?.NativeHost is DomText t) { t.Data = val; Callbacks.OnDomMutated?.Invoke(); }
-                else if (self.AsObject?.NativeHost is DomComment c) { c.Data = val; Callbacks.OnDomMutated?.Invoke(); }
+                if (self.AsObject?.NativeHost is DomText t) { var old = t.Data; t.Data = val; NotifyCharacterDataMutation(t, old); }
+                else if (self.AsObject?.NativeHost is DomComment c) { var old = c.Data; c.Data = val; NotifyCharacterDataMutation(c, old); }
                 return JsValue.Undefined;
             });
 
@@ -635,8 +906,10 @@ internal sealed class DomBindingContext
             {
                 if (self.AsObject?.NativeHost is DomNode n)
                 {
+                    var removed = n.ChildNodes.ToArray();
                     n.TextContent = args.Length > 0 && !args[0].IsNullOrUndefined ? rt.ToJsString(args[0]) : string.Empty;
-                    Callbacks.OnDomMutated?.Invoke();
+                    if (n is DomText or DomComment) NotifyCharacterDataMutation(n, null);
+                    else NotifyChildListMutation(n, n.ChildNodes.ToArray(), removed);
                 }
 
                 return JsValue.Undefined;
@@ -692,8 +965,9 @@ internal sealed class DomBindingContext
         {
             if (self.AsObject?.NativeHost is DomNode parent && args.Length > 0 && args[0].AsObject?.NativeHost is DomNode child)
             {
+                var added = child is DomDocumentFragment frag ? frag.ChildNodes.ToArray() : [child];
                 parent.AppendChild(child);
-                Callbacks.OnDomMutated?.Invoke();
+                NotifyChildListMutation(parent, added: added);
                 return args[0];
             }
 
@@ -705,7 +979,7 @@ internal sealed class DomBindingContext
             if (self.AsObject?.NativeHost is DomNode parent && args.Length > 0 && args[0].AsObject?.NativeHost is DomNode child)
             {
                 parent.RemoveChild(child);
-                Callbacks.OnDomMutated?.Invoke();
+                NotifyChildListMutation(parent, removed: [child]);
                 return args[0];
             }
 
@@ -717,8 +991,9 @@ internal sealed class DomBindingContext
             if (self.AsObject?.NativeHost is DomNode parent && args.Length > 0 && args[0].AsObject?.NativeHost is DomNode newChild)
             {
                 var refNode = args.Length > 1 ? args[1].AsObject?.NativeHost as DomNode : null;
+                var added = newChild is DomDocumentFragment frag ? frag.ChildNodes.ToArray() : [newChild];
                 parent.InsertBefore(newChild, refNode);
-                Callbacks.OnDomMutated?.Invoke();
+                NotifyChildListMutation(parent, added: added);
                 return args[0];
             }
 
@@ -730,8 +1005,9 @@ internal sealed class DomBindingContext
             if (self.AsObject?.NativeHost is DomNode parent && args.Length >= 2 &&
                 args[0].AsObject?.NativeHost is DomNode newChild && args[1].AsObject?.NativeHost is DomNode oldChild)
             {
+                var added = newChild is DomDocumentFragment frag ? frag.ChildNodes.ToArray() : [newChild];
                 parent.ReplaceChild(newChild, oldChild);
-                Callbacks.OnDomMutated?.Invoke();
+                NotifyChildListMutation(parent, added: added, removed: [oldChild]);
                 return args[1];
             }
 
@@ -742,8 +1018,10 @@ internal sealed class DomBindingContext
         {
             if (self.AsObject?.NativeHost is DomNode n)
             {
+                var parent = n.ParentNode;
                 n.Remove();
-                Callbacks.OnDomMutated?.Invoke();
+                if (parent is not null) NotifyChildListMutation(parent, removed: [n]);
+                else Callbacks.OnDomMutated?.Invoke();
             }
 
             return JsValue.Undefined;
@@ -753,19 +1031,24 @@ internal sealed class DomBindingContext
         {
             if (self.AsObject?.NativeHost is DomNode parent)
             {
+                var added = new List<DomNode>();
                 foreach (var arg in args)
                 {
                     if (arg.AsObject?.NativeHost is DomNode child)
                     {
+                        if (child is DomDocumentFragment frag) added.AddRange(frag.ChildNodes);
+                        else added.Add(child);
                         parent.AppendChild(child);
                     }
                     else
                     {
-                        parent.AppendChild(Document.CreateTextNode(rt.ToJsString(arg)));
+                        var tn = Document.CreateTextNode(rt.ToJsString(arg));
+                        added.Add(tn);
+                        parent.AppendChild(tn);
                     }
                 }
 
-                Callbacks.OnDomMutated?.Invoke();
+                NotifyChildListMutation(parent, added: added);
             }
 
             return JsValue.Undefined;
@@ -776,15 +1059,18 @@ internal sealed class DomBindingContext
             if (self.AsObject?.NativeHost is DomNode parent)
             {
                 var first = parent.FirstChild;
+                var added = new List<DomNode>();
                 foreach (var arg in args)
                 {
                     DomNode child = arg.AsObject?.NativeHost is DomNode node
                         ? node
                         : Document.CreateTextNode(rt.ToJsString(arg));
+                    if (child is DomDocumentFragment frag) added.AddRange(frag.ChildNodes);
+                    else added.Add(child);
                     parent.InsertBefore(child, first);
                 }
 
-                Callbacks.OnDomMutated?.Invoke();
+                NotifyChildListMutation(parent, added: added);
             }
 
             return JsValue.Undefined;
@@ -844,8 +1130,9 @@ internal sealed class DomBindingContext
             {
                 if (self.AsObject?.NativeHost is DomElement el)
                 {
+                    var old = el.GetAttribute("id");
                     el.Id = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
-                    Callbacks.OnDomMutated?.Invoke();
+                    NotifyAttributeMutation(el, "id", old);
                 }
 
                 return JsValue.Undefined;
@@ -857,8 +1144,9 @@ internal sealed class DomBindingContext
             {
                 if (self.AsObject?.NativeHost is DomElement el)
                 {
+                    var old = el.GetAttribute("class");
                     el.ClassName = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
-                    Callbacks.OnDomMutated?.Invoke();
+                    NotifyAttributeMutation(el, "class", old);
                 }
 
                 return JsValue.Undefined;
@@ -870,8 +1158,9 @@ internal sealed class DomBindingContext
             {
                 if (self.AsObject?.NativeHost is DomElement el)
                 {
+                    var removed = el.ChildNodes.ToArray();
                     el.TextContent = args.Length > 0 && !args[0].IsNullOrUndefined ? rt.ToJsString(args[0]) : string.Empty;
-                    Callbacks.OnDomMutated?.Invoke();
+                    NotifyChildListMutation(el, el.ChildNodes.ToArray(), removed);
                 }
 
                 return JsValue.Undefined;
@@ -883,8 +1172,9 @@ internal sealed class DomBindingContext
             {
                 if (self.AsObject?.NativeHost is DomElement el)
                 {
+                    var removed = el.ChildNodes.ToArray();
                     el.InnerHtml = args.Length > 0 && !args[0].IsNullOrUndefined ? rt.ToJsString(args[0]) : string.Empty;
-                    Callbacks.OnDomMutated?.Invoke();
+                    NotifyChildListMutation(el, el.ChildNodes.ToArray(), removed);
                 }
 
                 return JsValue.Undefined;
@@ -898,13 +1188,24 @@ internal sealed class DomBindingContext
                 {
                     var html = args.Length > 0 && !args[0].IsNullOrUndefined ? rt.ToJsString(args[0]) : string.Empty;
                     var frag = HtmlParser.ParseFragment(html, el.OwnerDocument ?? Document);
+                    var added = frag.ChildNodes.ToArray();
                     parent.InsertBefore(frag, el);
                     parent.RemoveChild(el);
-                    Callbacks.OnDomMutated?.Invoke();
+                    NotifyChildListMutation(parent, added, [el]);
                 }
 
                 return JsValue.Undefined;
             });
+
+        ElementPrototype.DefineAccessor("contentDocument", (_, self, _) =>
+            self.AsObject?.NativeHost is DomElement el && el.ContentDocument is { } subDoc
+                ? JsValue.FromObject(WrapNode(subDoc))
+                : JsValue.Null);
+
+        ElementPrototype.DefineAccessor("contentWindow", (_, self, _) =>
+            self.AsObject?.NativeHost is DomElement el && el.ContentDocument is { } subDoc
+                ? JsValue.FromObject(GetOrCreateIframeWindow(subDoc))
+                : JsValue.Null);
 
         ElementPrototype.DefineAccessor("value",
             (_, self, _) => self.AsObject?.NativeHost is DomElement el ? JsValue.FromString(el.Value) : JsValue.EmptyString,
@@ -1003,8 +1304,10 @@ internal sealed class DomBindingContext
         {
             if (self.AsObject?.NativeHost is DomElement el && args.Length >= 2)
             {
-                el.SetAttribute(rt.ToJsString(args[0]), rt.ToJsString(args[1]));
-                Callbacks.OnDomMutated?.Invoke();
+                var name = rt.ToJsString(args[0]);
+                var old = el.GetAttribute(name);
+                el.SetAttribute(name, rt.ToJsString(args[1]));
+                NotifyAttributeMutation(el, name, old);
             }
 
             return JsValue.Undefined;
@@ -1014,8 +1317,10 @@ internal sealed class DomBindingContext
         {
             if (self.AsObject?.NativeHost is DomElement el && args.Length > 0)
             {
-                el.RemoveAttribute(rt.ToJsString(args[0]));
-                Callbacks.OnDomMutated?.Invoke();
+                var name = rt.ToJsString(args[0]);
+                var old = el.GetAttribute(name);
+                el.RemoveAttribute(name);
+                NotifyAttributeMutation(el, name, old);
             }
 
             return JsValue.Undefined;
@@ -1028,11 +1333,12 @@ internal sealed class DomBindingContext
         {
             if (self.AsObject?.NativeHost is not DomElement el || args.Length == 0) return JsValue.False;
             var name = rt.ToJsString(args[0]);
+            var old = el.GetAttribute(name);
             var has = el.HasAttribute(name);
             var force = args.Length > 1 && !args[1].IsUndefined ? args[1].ToBoolean() : !has;
             if (force) el.SetAttribute(name, string.Empty);
             else el.RemoveAttribute(name);
-            Callbacks.OnDomMutated?.Invoke();
+            NotifyAttributeMutation(el, name, old);
             return JsValue.FromBoolean(force);
         });
 
@@ -1136,24 +1442,7 @@ internal sealed class DomBindingContext
         });
 
         ElementPrototype.DefineMethod("getBoundingClientRect", (_, self, _) =>
-        {
-            double x = 0, y = 0, w = 0, h = 0;
-            if (self.AsObject?.NativeHost is DomElement el && Callbacks.GetBoundingClientRect is not null)
-            {
-                (x, y, w, h) = Callbacks.GetBoundingClientRect(el);
-            }
-
-            var rect = new JsObject(Runtime.ObjectPrototype) { ClassName = "DOMRect" };
-            rect.DefineValue("x", JsValue.FromNumber(x));
-            rect.DefineValue("y", JsValue.FromNumber(y));
-            rect.DefineValue("width", JsValue.FromNumber(w));
-            rect.DefineValue("height", JsValue.FromNumber(h));
-            rect.DefineValue("left", JsValue.FromNumber(x));
-            rect.DefineValue("top", JsValue.FromNumber(y));
-            rect.DefineValue("right", JsValue.FromNumber(x + w));
-            rect.DefineValue("bottom", JsValue.FromNumber(y + h));
-            return JsValue.FromObject(rect);
-        });
+            JsValue.FromObject(BuildDomRect(self.AsObject?.NativeHost as DomElement)));
 
         void DefineAttrAccessor(string attrName)
         {
@@ -1164,8 +1453,9 @@ internal sealed class DomBindingContext
                 {
                     if (self.AsObject?.NativeHost is DomElement el)
                     {
+                        var old = el.GetAttribute(attrName);
                         el.SetAttribute(attrName, args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty);
-                        Callbacks.OnDomMutated?.Invoke();
+                        NotifyAttributeMutation(el, attrName, old);
                     }
 
                     return JsValue.Undefined;
@@ -1175,19 +1465,29 @@ internal sealed class DomBindingContext
 
     private void ConfigureDocumentPrototype()
     {
-        DocumentPrototype.DefineAccessor("documentElement", (_, _, _) => WrapNodeOrNull(Document.DocumentElement));
-        DocumentPrototype.DefineAccessor("head", (_, _, _) => WrapNodeOrNull(Document.Head));
-        DocumentPrototype.DefineAccessor("body", (_, _, _) => WrapNodeOrNull(Document.Body));
-        DocumentPrototype.DefineAccessor("activeElement", (_, _, _) => WrapNodeOrNull(ActiveElement ?? Document.Body));
+        DomDocument TargetDoc(JsValue self) => self.AsObject?.NativeHost as DomDocument ?? Document;
+
+        DocumentPrototype.DefineAccessor("documentElement", (_, self, _) => WrapNodeOrNull(TargetDoc(self).DocumentElement));
+        DocumentPrototype.DefineAccessor("head", (_, self, _) => WrapNodeOrNull(TargetDoc(self).Head));
+        DocumentPrototype.DefineAccessor("body", (_, self, _) => WrapNodeOrNull(TargetDoc(self).Body));
+        DocumentPrototype.DefineAccessor("activeElement", (_, self, _) => WrapNodeOrNull(ActiveElement ?? TargetDoc(self).Body));
         DocumentPrototype.DefineAccessor("readyState", (_, _, _) => JsValue.FromString("complete"));
-        DocumentPrototype.DefineAccessor("URL", (_, _, _) => JsValue.FromString(Callbacks.GetUrl?.Invoke() ?? Document.Url));
-        DocumentPrototype.DefineAccessor("documentURI", (_, _, _) => JsValue.FromString(Callbacks.GetUrl?.Invoke() ?? Document.Url));
+        DocumentPrototype.DefineAccessor("URL", (_, self, _) =>
+        {
+            var doc = TargetDoc(self);
+            return JsValue.FromString(ReferenceEquals(doc, Document) ? (Callbacks.GetUrl?.Invoke() ?? doc.Url) : doc.Url);
+        });
+        DocumentPrototype.DefineAccessor("documentURI", (_, self, _) =>
+        {
+            var doc = TargetDoc(self);
+            return JsValue.FromString(ReferenceEquals(doc, Document) ? (Callbacks.GetUrl?.Invoke() ?? doc.Url) : doc.Url);
+        });
 
         DocumentPrototype.DefineAccessor("title",
-            (_, _, _) => JsValue.FromString(Document.Title),
-            (rt, _, args) =>
+            (_, self, _) => JsValue.FromString(TargetDoc(self).Title),
+            (rt, self, args) =>
             {
-                Document.Title = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
+                TargetDoc(self).Title = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
                 Callbacks.OnDomMutated?.Invoke();
                 return JsValue.Undefined;
             });
@@ -1204,42 +1504,68 @@ internal sealed class DomBindingContext
                 return JsValue.Undefined;
             });
 
-        DocumentPrototype.DefineMethod("getElementById", (rt, _, args) =>
-            args.Length > 0 ? WrapNodeOrNull(Document.GetElementById(rt.ToJsString(args[0]))) : JsValue.Null);
+        DocumentPrototype.DefineMethod("getElementById", (rt, self, args) =>
+            args.Length > 0 ? WrapNodeOrNull(TargetDoc(self).GetElementById(rt.ToJsString(args[0]))) : JsValue.Null);
 
-        DocumentPrototype.DefineMethod("getElementsByTagName", (rt, _, args) =>
-            args.Length > 0 ? WrapNodeList(Document.GetElementsByTagName(rt.ToJsString(args[0]))) : WrapNodeList([]));
+        DocumentPrototype.DefineMethod("getElementsByTagName", (rt, self, args) =>
+            args.Length > 0 ? WrapNodeList(TargetDoc(self).GetElementsByTagName(rt.ToJsString(args[0]))) : WrapNodeList([]));
 
-        DocumentPrototype.DefineMethod("getElementsByClassName", (rt, _, args) =>
-            args.Length > 0 ? WrapNodeList(Document.GetElementsByClassName(rt.ToJsString(args[0]))) : WrapNodeList([]));
+        DocumentPrototype.DefineMethod("getElementsByClassName", (rt, self, args) =>
+            args.Length > 0 ? WrapNodeList(TargetDoc(self).GetElementsByClassName(rt.ToJsString(args[0]))) : WrapNodeList([]));
 
-        DocumentPrototype.DefineMethod("getElementsByName", (rt, _, args) =>
+        DocumentPrototype.DefineMethod("getElementsByName", (rt, self, args) =>
         {
             if (args.Length == 0) return WrapNodeList([]);
             var name = rt.ToJsString(args[0]);
-            return WrapNodeList(Document.DescendantElements().Where(e => string.Equals(e.GetAttribute("name"), name, StringComparison.Ordinal)));
+            return WrapNodeList(TargetDoc(self).DescendantElements().Where(e => string.Equals(e.GetAttribute("name"), name, StringComparison.Ordinal)));
         });
 
-        DocumentPrototype.DefineMethod("querySelector", (rt, _, args) =>
-            args.Length > 0 ? WrapNodeOrNull(Document.QuerySelector(rt.ToJsString(args[0]))) : JsValue.Null);
+        DocumentPrototype.DefineMethod("querySelector", (rt, self, args) =>
+            args.Length > 0 ? WrapNodeOrNull(TargetDoc(self).QuerySelector(rt.ToJsString(args[0]))) : JsValue.Null);
 
-        DocumentPrototype.DefineMethod("querySelectorAll", (rt, _, args) =>
-            args.Length > 0 ? WrapNodeList(Document.QuerySelectorAll(rt.ToJsString(args[0]))) : WrapNodeList([]));
+        DocumentPrototype.DefineMethod("querySelectorAll", (rt, self, args) =>
+            args.Length > 0 ? WrapNodeList(TargetDoc(self).QuerySelectorAll(rt.ToJsString(args[0]))) : WrapNodeList([]));
 
-        DocumentPrototype.DefineMethod("createElement", (rt, _, args) =>
+        DocumentPrototype.DefineMethod("createElement", (rt, self, args) =>
         {
             if (args.Length == 0) throw rt.CreateJsException("TypeError", "createElement requires a tag name");
-            return JsValue.FromObject(WrapNode(Document.CreateElement(rt.ToJsString(args[0]))));
+            return JsValue.FromObject(WrapNode(TargetDoc(self).CreateElement(rt.ToJsString(args[0]))));
         });
 
-        DocumentPrototype.DefineMethod("createTextNode", (rt, _, args) =>
-            JsValue.FromObject(WrapNode(Document.CreateTextNode(args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty))));
+        DocumentPrototype.DefineMethod("createTextNode", (rt, self, args) =>
+            JsValue.FromObject(WrapNode(TargetDoc(self).CreateTextNode(args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty))));
 
-        DocumentPrototype.DefineMethod("createComment", (rt, _, args) =>
-            JsValue.FromObject(WrapNode(Document.CreateComment(args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty))));
+        DocumentPrototype.DefineMethod("createComment", (rt, self, args) =>
+            JsValue.FromObject(WrapNode(TargetDoc(self).CreateComment(args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty))));
 
-        DocumentPrototype.DefineMethod("createDocumentFragment", (_, _, _) =>
-            JsValue.FromObject(WrapNode(Document.CreateDocumentFragment())));
+        DocumentPrototype.DefineMethod("createDocumentFragment", (_, self, _) =>
+            JsValue.FromObject(WrapNode(TargetDoc(self).CreateDocumentFragment())));
+
+        void WriteHtml(JsRuntime rt, JsValue self, JsValue[] args, bool appendNewline)
+        {
+            var doc = TargetDoc(self);
+            var sb = new StringBuilder();
+            foreach (var a in args) sb.Append(rt.ToJsString(a));
+            if (appendNewline) sb.Append('\n');
+            var html = sb.ToString();
+            if (html.Length == 0) return;
+
+            DomNode target = doc.Body ?? doc.DocumentElement ?? (DomNode)doc;
+            if (doc.Body is null && doc.DocumentElement is { } htmlEl)
+            {
+                var body = doc.CreateElement("body");
+                htmlEl.AppendChild(body);
+                target = body;
+            }
+
+            var frag = HtmlParser.ParseFragment(html, doc);
+            var added = frag.ChildNodes.ToArray();
+            target.AppendChild(frag);
+            NotifyChildListMutation(target, added: added);
+        }
+
+        DocumentPrototype.DefineMethod("write", (rt, self, args) => { WriteHtml(rt, self, args, false); return JsValue.Undefined; });
+        DocumentPrototype.DefineMethod("writeln", (rt, self, args) => { WriteHtml(rt, self, args, true); return JsValue.Undefined; });
     }
 
     private JsObject CreateClassListObject(DomElement el)
@@ -1384,7 +1710,7 @@ public static class DomBindings
         {
             if (args.Length > 0 && args[0].AsObject?.NativeHost is DomElement el)
             {
-                return JsValue.FromObject(new JsStyleObject(el, runtime.ObjectPrototype, null));
+                return JsValue.FromObject(new JsComputedStyleObject(el, callbacks, runtime.ObjectPrototype));
             }
 
             return JsValue.FromObject(new JsObject(runtime.ObjectPrototype));
@@ -1403,9 +1729,15 @@ public static class DomBindings
         var historyObj = CreateHistoryObject(runtime, document, callbacks);
         win.DefineValue("history", JsValue.FromObject(historyObj), enumerable: false);
 
-        // localStorage & sessionStorage
-        win.DefineValue("localStorage", JsValue.FromObject(CreateStorageObject(runtime)), enumerable: false);
-        win.DefineValue("sessionStorage", JsValue.FromObject(CreateStorageObject(runtime)), enumerable: false);
+        // localStorage & sessionStorage (per-origin persistent via GetStorageBucket when provided)
+        var origin = ExtractOrigin(callbacks.GetUrl?.Invoke() ?? document.Url);
+        var localBucket = callbacks.GetStorageBucket?.Invoke(origin, false) ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        var sessionBucket = callbacks.GetStorageBucket?.Invoke(origin, true) ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        win.DefineValue("localStorage", JsValue.FromObject(CreateStorageObject(runtime, localBucket)), enumerable: false);
+        win.DefineValue("sessionStorage", JsValue.FromObject(CreateStorageObject(runtime, sessionBucket)), enumerable: false);
+
+        // Observers: MutationObserver, ResizeObserver, IntersectionObserver
+        RegisterObservers(runtime, ctx, callbacks, win);
 
         // Event & CustomEvent constructors
         var eventCtor = new JsNativeFunction("Event", (rt, _, args) =>
@@ -1573,10 +1905,257 @@ public static class DomBindings
         return hist;
     }
 
-    private static JsObject CreateStorageObject(JsRuntime rt)
+    private static string ExtractOrigin(string url)
     {
-        var store = new Dictionary<string, string>(StringComparer.Ordinal);
-        var order = new List<string>();
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+            (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+             uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)))
+        {
+            return uri.IsDefaultPort ? $"{uri.Scheme}://{uri.Host}" : $"{uri.Scheme}://{uri.Host}:{uri.Port}";
+        }
+
+        return "null";
+    }
+
+    private static void RegisterObservers(JsRuntime runtime, DomBindingContext ctx, JsHostCallbacks callbacks, JsObject win)
+    {
+        // MutationObserver
+        var moProto = new JsObject(runtime.ObjectPrototype) { ClassName = "MutationObserver" };
+        moProto.DefineMethod("observe", (rt, self, args) =>
+        {
+            if (self.AsObject?.NativeHost is not JsMutationObserverHost host ||
+                args.Length == 0 || args[0].AsObject?.NativeHost is not DomNode target)
+            {
+                return JsValue.Undefined;
+            }
+
+            var childList = false;
+            var attributes = false;
+            var characterData = false;
+            var subtree = false;
+            var attrOld = false;
+            var charOld = false;
+
+            if (args.Length > 1 && args[1].AsObject is { } opts)
+            {
+                childList = opts.GetProperty("childList", rt).ToBoolean();
+                attributes = opts.GetProperty("attributes", rt).ToBoolean();
+                characterData = opts.GetProperty("characterData", rt).ToBoolean();
+                subtree = opts.GetProperty("subtree", rt).ToBoolean();
+                attrOld = opts.GetProperty("attributeOldValue", rt).ToBoolean();
+                charOld = opts.GetProperty("characterDataOldValue", rt).ToBoolean();
+                if (attrOld) attributes = true;
+                if (charOld) characterData = true;
+            }
+
+            host.Registrations.RemoveAll(r => ReferenceEquals(r.Target, target));
+            host.Registrations.Add(new JsMutationRegistration
+            {
+                Target = target,
+                ChildList = childList,
+                Attributes = attributes,
+                CharacterData = characterData,
+                Subtree = subtree,
+                AttributeOldValue = attrOld,
+                CharacterDataOldValue = charOld,
+            });
+            ctx.RegisterMutationObserver(host);
+            return JsValue.Undefined;
+        });
+        moProto.DefineMethod("disconnect", (_, self, _) =>
+        {
+            if (self.AsObject?.NativeHost is JsMutationObserverHost host)
+            {
+                ctx.UnregisterMutationObserver(host);
+            }
+
+            return JsValue.Undefined;
+        });
+        moProto.DefineMethod("takeRecords", (_, self, _) =>
+        {
+            if (self.AsObject?.NativeHost is JsMutationObserverHost host)
+            {
+                var batch = host.Queue.ToArray();
+                host.Queue.Clear();
+                return ctx.BuildMutationRecordsArray(batch);
+            }
+
+            return JsValue.FromArray(new JsArray(runtime.ArrayPrototype));
+        });
+
+        var moCtor = new JsNativeFunction("MutationObserver", (rt, self, args) =>
+        {
+            if (args.Length == 0 || !args[0].IsCallable)
+                throw rt.CreateJsException("TypeError", "MutationObserver callback must be a function");
+            var obj = self.AsObject ?? new JsObject(moProto);
+            obj.Prototype = moProto;
+            obj.ClassName = "MutationObserver";
+            var host = new JsMutationObserverHost(args[0]) { ObserverObject = obj };
+            obj.NativeHost = host;
+            return JsValue.FromObject(obj);
+        }, runtime.FunctionPrototype);
+        moCtor.DefineValue("prototype", JsValue.FromObject(moProto), writable: false, enumerable: false, configurable: false);
+        win.DefineValue("MutationObserver", JsValue.FromNativeFunction(moCtor), enumerable: false);
+
+        // ResizeObserver
+        var roProto = new JsObject(runtime.ObjectPrototype) { ClassName = "ResizeObserver" };
+        roProto.DefineMethod("observe", (rt, self, args) =>
+        {
+            if (self.AsObject?.NativeHost is not ValueTuple<JsValue, HashSet<DomElement>> state ||
+                args.Length == 0 || args[0].AsObject?.NativeHost is not DomElement el)
+            {
+                return JsValue.Undefined;
+            }
+
+            state.Item2.Add(el);
+            var targetWrapper = args[0];
+            rt.EnqueueMicrotask(() =>
+            {
+                if (!state.Item2.Contains(el)) return;
+                var entry = new JsObject(rt.ObjectPrototype) { ClassName = "ResizeObserverEntry" };
+                entry.DefineValue("target", targetWrapper);
+                entry.DefineValue("contentRect", JsValue.FromObject(ctx.BuildDomRect(el)));
+                var entries = new JsArray([JsValue.FromObject(entry)], rt.ArrayPrototype);
+                rt.Call(state.Item1, self, JsValue.FromArray(entries), self);
+            });
+            return JsValue.Undefined;
+        });
+        roProto.DefineMethod("unobserve", (_, self, args) =>
+        {
+            if (self.AsObject?.NativeHost is ValueTuple<JsValue, HashSet<DomElement>> state &&
+                args.Length > 0 && args[0].AsObject?.NativeHost is DomElement el)
+            {
+                state.Item2.Remove(el);
+            }
+
+            return JsValue.Undefined;
+        });
+        roProto.DefineMethod("disconnect", (_, self, _) =>
+        {
+            if (self.AsObject?.NativeHost is ValueTuple<JsValue, HashSet<DomElement>> state)
+            {
+                state.Item2.Clear();
+            }
+
+            return JsValue.Undefined;
+        });
+
+        var roCtor = new JsNativeFunction("ResizeObserver", (rt, self, args) =>
+        {
+            if (args.Length == 0 || !args[0].IsCallable)
+                throw rt.CreateJsException("TypeError", "ResizeObserver callback must be a function");
+            var obj = self.AsObject ?? new JsObject(roProto);
+            obj.Prototype = roProto;
+            obj.ClassName = "ResizeObserver";
+            obj.NativeHost = (args[0], new HashSet<DomElement>(ReferenceEqualityComparer.Instance));
+            return JsValue.FromObject(obj);
+        }, runtime.FunctionPrototype);
+        roCtor.DefineValue("prototype", JsValue.FromObject(roProto), writable: false, enumerable: false, configurable: false);
+        win.DefineValue("ResizeObserver", JsValue.FromNativeFunction(roCtor), enumerable: false);
+
+        // IntersectionObserver
+        var ioProto = new JsObject(runtime.ObjectPrototype) { ClassName = "IntersectionObserver" };
+        ioProto.DefineMethod("observe", (rt, self, args) =>
+        {
+            if (self.AsObject?.NativeHost is not ValueTuple<JsValue, HashSet<DomElement>> state ||
+                args.Length == 0 || args[0].AsObject?.NativeHost is not DomElement el)
+            {
+                return JsValue.Undefined;
+            }
+
+            state.Item2.Add(el);
+            var targetWrapper = args[0];
+            rt.EnqueueMicrotask(() =>
+            {
+                if (!state.Item2.Contains(el)) return;
+                double x = 0, y = 0, w = 0, h = 0;
+                if (callbacks.GetBoundingClientRect is not null)
+                {
+                    (x, y, w, h) = callbacks.GetBoundingClientRect(el);
+                }
+
+                var (vw, vh) = callbacks.GetViewportSize?.Invoke() ?? (1280, 720);
+                var ix0 = Math.Max(0, x);
+                var iy0 = Math.Max(0, y);
+                var ix1 = Math.Min(vw, x + w);
+                var iy1 = Math.Min(vh, y + h);
+                var iw = Math.Max(0, ix1 - ix0);
+                var ih = Math.Max(0, iy1 - iy0);
+                var area = w * h;
+                var interArea = iw * ih;
+                var isIntersecting = (x < vw && x + w > 0 && y < vh && y + h > 0) || (w == 0 && h == 0 && x >= 0 && x <= vw && y >= 0 && y <= vh);
+                var ratio = area > 0 ? Math.Clamp(interArea / area, 0, 1) : (isIntersecting ? 1.0 : 0.0);
+
+                var interRect = new JsObject(rt.ObjectPrototype) { ClassName = "DOMRect" };
+                interRect.DefineValue("x", JsValue.FromNumber(ix0));
+                interRect.DefineValue("y", JsValue.FromNumber(iy0));
+                interRect.DefineValue("width", JsValue.FromNumber(iw));
+                interRect.DefineValue("height", JsValue.FromNumber(ih));
+                interRect.DefineValue("left", JsValue.FromNumber(ix0));
+                interRect.DefineValue("top", JsValue.FromNumber(iy0));
+                interRect.DefineValue("right", JsValue.FromNumber(ix0 + iw));
+                interRect.DefineValue("bottom", JsValue.FromNumber(iy0 + ih));
+
+                var rootBounds = new JsObject(rt.ObjectPrototype) { ClassName = "DOMRect" };
+                rootBounds.DefineValue("x", JsValue.Zero);
+                rootBounds.DefineValue("y", JsValue.Zero);
+                rootBounds.DefineValue("width", JsValue.FromNumber(vw));
+                rootBounds.DefineValue("height", JsValue.FromNumber(vh));
+                rootBounds.DefineValue("left", JsValue.Zero);
+                rootBounds.DefineValue("top", JsValue.Zero);
+                rootBounds.DefineValue("right", JsValue.FromNumber(vw));
+                rootBounds.DefineValue("bottom", JsValue.FromNumber(vh));
+
+                var entry = new JsObject(rt.ObjectPrototype) { ClassName = "IntersectionObserverEntry" };
+                entry.DefineValue("target", targetWrapper);
+                entry.DefineValue("isIntersecting", JsValue.FromBoolean(isIntersecting));
+                entry.DefineValue("intersectionRatio", JsValue.FromNumber(ratio));
+                entry.DefineValue("boundingClientRect", JsValue.FromObject(ctx.BuildDomRect(el)));
+                entry.DefineValue("intersectionRect", JsValue.FromObject(interRect));
+                entry.DefineValue("rootBounds", JsValue.FromObject(rootBounds));
+
+                var entries = new JsArray([JsValue.FromObject(entry)], rt.ArrayPrototype);
+                rt.Call(state.Item1, self, JsValue.FromArray(entries), self);
+            });
+            return JsValue.Undefined;
+        });
+        ioProto.DefineMethod("unobserve", (_, self, args) =>
+        {
+            if (self.AsObject?.NativeHost is ValueTuple<JsValue, HashSet<DomElement>> state &&
+                args.Length > 0 && args[0].AsObject?.NativeHost is DomElement el)
+            {
+                state.Item2.Remove(el);
+            }
+
+            return JsValue.Undefined;
+        });
+        ioProto.DefineMethod("disconnect", (_, self, _) =>
+        {
+            if (self.AsObject?.NativeHost is ValueTuple<JsValue, HashSet<DomElement>> state)
+            {
+                state.Item2.Clear();
+            }
+
+            return JsValue.Undefined;
+        });
+        ioProto.DefineMethod("takeRecords", (_, _, _) => JsValue.FromArray(new JsArray(runtime.ArrayPrototype)));
+
+        var ioCtor = new JsNativeFunction("IntersectionObserver", (rt, self, args) =>
+        {
+            if (args.Length == 0 || !args[0].IsCallable)
+                throw rt.CreateJsException("TypeError", "IntersectionObserver callback must be a function");
+            var obj = self.AsObject ?? new JsObject(ioProto);
+            obj.Prototype = ioProto;
+            obj.ClassName = "IntersectionObserver";
+            obj.NativeHost = (args[0], new HashSet<DomElement>(ReferenceEqualityComparer.Instance));
+            return JsValue.FromObject(obj);
+        }, runtime.FunctionPrototype);
+        ioCtor.DefineValue("prototype", JsValue.FromObject(ioProto), writable: false, enumerable: false, configurable: false);
+        win.DefineValue("IntersectionObserver", JsValue.FromNativeFunction(ioCtor), enumerable: false);
+    }
+
+    private static JsObject CreateStorageObject(JsRuntime rt, Dictionary<string, string> store)
+    {
         var storage = new JsObject(rt.ObjectPrototype) { ClassName = "Storage" };
 
         storage.DefineAccessor("length", (_, _, _) => JsValue.FromNumber(store.Count));
@@ -1590,32 +2169,34 @@ public static class DomBindings
         storage.DefineMethod("setItem", (r, _, args) =>
         {
             if (args.Length < 2) return JsValue.Undefined;
-            var key = r.ToJsString(args[0]);
-            var val = r.ToJsString(args[1]);
-            if (!store.ContainsKey(key)) order.Add(key);
-            store[key] = val;
+            store[r.ToJsString(args[0])] = r.ToJsString(args[1]);
             return JsValue.Undefined;
         });
 
         storage.DefineMethod("removeItem", (r, _, args) =>
         {
             if (args.Length == 0) return JsValue.Undefined;
-            var key = r.ToJsString(args[0]);
-            if (store.Remove(key)) order.Remove(key);
+            store.Remove(r.ToJsString(args[0]));
             return JsValue.Undefined;
         });
 
         storage.DefineMethod("clear", (_, _, _) =>
         {
             store.Clear();
-            order.Clear();
             return JsValue.Undefined;
         });
 
         storage.DefineMethod("key", (_, _, args) =>
         {
             var idx = args.Length > 0 ? args[0].ToInt32() : -1;
-            return idx >= 0 && idx < order.Count ? JsValue.FromString(order[idx]) : JsValue.Null;
+            if (idx < 0 || idx >= store.Count) return JsValue.Null;
+            var i = 0;
+            foreach (var k in store.Keys)
+            {
+                if (i++ == idx) return JsValue.FromString(k);
+            }
+
+            return JsValue.Null;
         });
 
         return storage;
@@ -1640,11 +2221,21 @@ public static class DomBindings
 
         if (args.Length > 1 && args[1].AsObject is { } init)
         {
+            var signalVal = init.GetProperty("signal", rt);
+            if (signalVal.AsObject?.NativeHost is JsAbortSignalState sig && sig.Aborted)
+            {
+                return rt.CreateRejectedPromise(sig.Reason.IsUndefined ? rt.CreateError("AbortError", "The operation was aborted.") : sig.Reason);
+            }
+
             var m = init.GetProperty("method", rt);
             if (!m.IsNullOrUndefined) method = rt.ToJsString(m).ToUpperInvariant();
 
             var h = init.GetProperty("headers", rt);
-            if (h.AsObject is { } hObj)
+            if (h.AsObject?.NativeHost is JsHeadersStorage hs)
+            {
+                headers = new Dictionary<string, string>(hs.Entries, StringComparer.OrdinalIgnoreCase);
+            }
+            else if (h.AsObject is { } hObj)
             {
                 headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var k in hObj.OwnEnumerableKeys())
@@ -1656,46 +2247,32 @@ public static class DomBindings
             var b = init.GetProperty("body", rt);
             if (!b.IsNullOrUndefined)
             {
-                body = rt.ToJsString(b);
+                if (b.AsObject?.NativeHost is JsFormDataStorage fd)
+                {
+                    body = string.Join("&", fd.Entries.Select(e => $"{Uri.EscapeDataString(e.Name)}={Uri.EscapeDataString(rt.ToJsString(e.Value))}"));
+                    headers ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (!headers.ContainsKey("Content-Type"))
+                    {
+                        headers["Content-Type"] = "application/x-www-form-urlencoded";
+                    }
+                }
+                else
+                {
+                    body = rt.ToJsString(b);
+                }
             }
         }
 
         try
         {
             var resp = callbacks.FetchSync(url, method, headers, body);
-            var headersObj = new JsObject(rt.ObjectPrototype) { ClassName = "Headers" };
-            headersObj.DefineMethod("get", (r, _, a) =>
+            var headersStorage = new JsHeadersStorage();
+            foreach (var (k, v) in resp.Headers) headersStorage.Entries[k.ToLowerInvariant()] = v;
+            var headersObj = new JsObject(rt.HeadersPrototype)
             {
-                if (a.Length == 0) return JsValue.Null;
-                var name = r.ToJsString(a[0]);
-                foreach (var (k, v) in resp.Headers)
-                {
-                    if (k.Equals(name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return JsValue.FromString(v);
-                    }
-                }
-
-                return JsValue.Null;
-            });
-            headersObj.DefineMethod("has", (r, _, a) =>
-            {
-                if (a.Length == 0) return JsValue.False;
-                var name = r.ToJsString(a[0]);
-                return JsValue.FromBoolean(resp.Headers.Keys.Any(k => k.Equals(name, StringComparison.OrdinalIgnoreCase)));
-            });
-            headersObj.DefineMethod("forEach", (r, _, a) =>
-            {
-                if (a.Length > 0 && a[0].IsCallable)
-                {
-                    foreach (var (k, v) in resp.Headers)
-                    {
-                        r.Call(a[0], JsValue.Undefined, JsValue.FromString(v), JsValue.FromString(k), JsValue.FromObject(headersObj));
-                    }
-                }
-
-                return JsValue.Undefined;
-            });
+                ClassName = "Headers",
+                NativeHost = headersStorage,
+            };
 
             var respObj = new JsObject(rt.ObjectPrototype) { ClassName = "Response" };
             respObj.DefineValue("ok", JsValue.FromBoolean(resp.Ok));

@@ -14,12 +14,14 @@ public sealed class WebDriverServer : IAsyncDisposable
 {
     private const string ElementKey = "element-6066-11e4-a52e-4f735466cecf";
 
+    private readonly BrowserOptions? _defaultOptions;
     private readonly ConcurrentDictionary<string, WebDriverSession> _sessions = new(StringComparer.Ordinal);
     private readonly RawHttpServer _httpServer;
 
-    public WebDriverServer(string host = "127.0.0.1", int port = 4444)
+    public WebDriverServer(string host = "127.0.0.1", int port = 4444, BrowserOptions? defaultOptions = null)
     {
         Host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
+        _defaultOptions = defaultOptions;
         _httpServer = new RawHttpServer(Host, port, HandleRequestAsync);
     }
 
@@ -72,7 +74,23 @@ public sealed class WebDriverServer : IAsyncDisposable
             // POST /session
             if (method == "POST" && path == "/session")
             {
-                var options = new BrowserOptions();
+                var options = _defaultOptions is null
+                    ? new BrowserOptions()
+                    : new BrowserOptions
+                    {
+                        ViewportWidth = _defaultOptions.ViewportWidth,
+                        ViewportHeight = _defaultOptions.ViewportHeight,
+                        JavaScriptEnabled = _defaultOptions.JavaScriptEnabled,
+                        UserAgent = _defaultOptions.UserAgent,
+                        Timeout = _defaultOptions.Timeout,
+                        AllowFileUrls = _defaultOptions.AllowFileUrls,
+                        BlockPrivateIps = _defaultOptions.BlockPrivateIps,
+                        MaxResponseBytes = _defaultOptions.MaxResponseBytes,
+                        MaxDomNodes = _defaultOptions.MaxDomNodes,
+                        ProxyUrl = _defaultOptions.ProxyUrl,
+                        ExtraHeaders = new Dictionary<string, string>(_defaultOptions.ExtraHeaders, StringComparer.OrdinalIgnoreCase),
+                        BlockedResourceTypes = new HashSet<string>(_defaultOptions.BlockedResourceTypes, StringComparer.OrdinalIgnoreCase)
+                    };
                 var body = ParseBodyObject(req);
                 if (body is not null)
                 {

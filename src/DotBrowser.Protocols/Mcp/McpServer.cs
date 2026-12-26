@@ -1,8 +1,11 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DotBrowser.Core.Browser;
 using DotBrowser.Core.Dom;
 using DotBrowser.Core.JavaScript;
+using DotBrowser.Core.Network;
+using DotBrowser.Protocols.Http;
 
 namespace DotBrowser.Protocols.Mcp;
 
@@ -10,6 +13,7 @@ public sealed class McpServer : IDisposable
 {
     private readonly BrowserContext _context;
     private readonly bool _ownsContext;
+    private readonly SemaphoreSlim _execLock = new(1, 1);
     private BrowserPage _activePage;
 
     public McpServer(BrowserContext? context = null, BrowserOptions? options = null)
@@ -30,6 +34,8 @@ public sealed class McpServer : IDisposable
 
     public BrowserContext Context => _context;
     public BrowserPage ActivePage => _activePage;
+    public int HttpPort { get; private set; }
+    public event Action<int>? HttpStarted;
 
     public async Task RunAsync(TextReader input, TextWriter output, CancellationToken ct = default)
     {
@@ -51,50 +57,132 @@ public sealed class McpServer : IDisposable
             if (line is null) break;
             if (string.IsNullOrWhiteSpace(line)) continue;
 
-            JsonDocument? doc = null;
             try
             {
-                doc = JsonDocument.Parse(line);
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) continue;
-
-                var hasId = root.TryGetProperty("id", out var idEl);
-                var method = root.TryGetProperty("method", out var mEl) ? mEl.GetString() ?? "" : "";
-                JsonElement? @params = root.TryGetProperty("params", out var pEl) ? pEl : null;
-
-                // Notifications (no id) get no response.
-                if (!hasId || method == "notifications/initialized" || method.StartsWith("notifications/", StringComparison.Ordinal))
+                var responseJson = await ProcessJsonRpcMessageAsync(line, ct).ConfigureAwait(false);
+                if (responseJson is not null)
                 {
-                    continue;
-                }
-
-                var idNode = JsonNode.Parse(idEl.GetRawText());
-                var response = await HandleRequestAsync(idNode, method, @params, ct).ConfigureAwait(false);
-                if (response is not null)
-                {
-                    await output.WriteLineAsync(response.ToJsonString().AsMemory(), ct).ConfigureAwait(false);
+                    await output.WriteLineAsync(responseJson.AsMemory(), ct).ConfigureAwait(false);
                     await output.FlushAsync(ct).ConfigureAwait(false);
                 }
-            }
-            catch (JsonException ex)
-            {
-                var err = BuildErrorResponse(null, -32700, $"Parse error: {ex.Message}");
-                await output.WriteLineAsync(err.ToJsonString().AsMemory(), ct).ConfigureAwait(false);
-                await output.FlushAsync(ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[dotbrowser mcp] error: {ex.Message}");
             }
+        }
+    }
+
+    public async Task RunHttpAsync(string host = "127.0.0.1", int port = 3000, CancellationToken ct = default)
+    {
+        var bindHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
+        await using var httpServer = new RawHttpServer(bindHost, port, HandleHttpRequestAsync);
+        httpServer.Start();
+        HttpPort = httpServer.Port;
+        HttpStarted?.Invoke(HttpPort);
+
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Clean shutdown.
+        }
+        finally
+        {
+            HttpPort = 0;
+        }
+    }
+
+    private async Task HandleHttpRequestAsync(RawHttpContext ctx, CancellationToken ct)
+    {
+        var req = ctx.Request;
+        var path = req.Path.TrimEnd('/');
+        if (string.IsNullOrEmpty(path)) path = "/";
+
+        if (req.Method.Equals("GET", StringComparison.OrdinalIgnoreCase) && path == "/health")
+        {
+            var health = new JsonObject
+            {
+                ["status"] = "ok",
+                ["name"] = "dotbrowser",
+                ["version"] = "1.0.0",
+                ["tools"] = 25
+            };
+            await ctx.SendJsonAsync(200, health.ToJsonString(), ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (req.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) && path == "/mcp")
+        {
+            var body = req.GetBodyText();
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                var err = BuildErrorResponse(null, -32700, "Empty request body.");
+                await ctx.SendJsonAsync(400, err.ToJsonString(), ct).ConfigureAwait(false);
+                return;
+            }
+
+            var responseJson = await ProcessJsonRpcMessageAsync(body, ct).ConfigureAwait(false);
+            if (responseJson is null)
+            {
+                await ctx.SendEmptyAsync(202, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await ctx.SendJsonAsync(200, responseJson, ct).ConfigureAwait(false);
+            }
+            return;
+        }
+
+        await ctx.SendJsonAsync(404, BuildErrorResponse(null, -32601, $"Not found: {req.Method} {path}").ToJsonString(), ct).ConfigureAwait(false);
+    }
+
+    public async Task<string?> ProcessJsonRpcMessageAsync(string json, CancellationToken ct = default)
+    {
+        JsonDocument? doc = null;
+        try
+        {
+            doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return BuildErrorResponse(null, -32600, "Invalid Request").ToJsonString();
+
+            var hasId = root.TryGetProperty("id", out var idEl);
+            var method = root.TryGetProperty("method", out var mEl) ? mEl.GetString() ?? "" : "";
+            JsonElement? @params = root.TryGetProperty("params", out var pEl) ? pEl : null;
+
+            if (!hasId || method == "notifications/initialized" || method.StartsWith("notifications/", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            var idNode = JsonNode.Parse(idEl.GetRawText());
+            await _execLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var response = await HandleRequestAsync(idNode, method, @params, ct).ConfigureAwait(false);
+                return response?.ToJsonString();
+            }
             finally
             {
-                doc?.Dispose();
+                _execLock.Release();
             }
+        }
+        catch (JsonException ex)
+        {
+            return BuildErrorResponse(null, -32700, $"Parse error: {ex.Message}").ToJsonString();
+        }
+        finally
+        {
+            doc?.Dispose();
         }
     }
 
     public void Dispose()
     {
+        _execLock.Dispose();
         if (_ownsContext)
         {
             _context.Dispose();
@@ -185,12 +273,20 @@ public sealed class McpServer : IDisposable
             case "browser_snapshot":
             {
                 var interactive = GetBool(args, "interactive");
+                var diff = GetBool(args, "diff");
+                if (diff)
+                {
+                    return ToolText(_activePage.GetAccessibilitySnapshotDiff(interactive));
+                }
                 var snap = _activePage.GetAccessibilitySnapshot(interactive);
                 return ToolText(snap.TextTree);
             }
 
             case "browser_markdown":
-                return ToolText(_activePage.ToMarkdown());
+            {
+                var mainOnly = GetBool(args, "mainOnly");
+                return ToolText(_activePage.ToMarkdown(mainOnly));
+            }
 
             case "browser_html":
             {
@@ -409,6 +505,161 @@ public sealed class McpServer : IDisposable
                 return ToolText(FormatIndented(arr));
             }
 
+            case "browser_wait":
+            {
+                var timeoutMs = GetInt(args, "timeoutMs", 10_000);
+                var timeout = TimeSpan.FromMilliseconds(Math.Max(1, timeoutMs));
+                var selector = GetString(args, "selector");
+                var text = GetString(args, "text");
+                var networkIdle = GetBool(args, "networkIdle");
+                var ms = GetInt(args, "ms", 0);
+
+                if (!string.IsNullOrWhiteSpace(selector))
+                {
+                    var found = await _activePage.WaitForSelectorAsync(selector, timeout, ct).ConfigureAwait(false);
+                    return found is not null ? ToolText($"Selector '{selector}' appeared.") : ToolError($"Timed out waiting for selector '{selector}'.");
+                }
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    var found = await _activePage.WaitForTextAsync(text, timeout, ct).ConfigureAwait(false);
+                    return found ? ToolText($"Text '{text}' appeared.") : ToolError($"Timed out waiting for text '{text}'.");
+                }
+                if (networkIdle)
+                {
+                    var idle = await _activePage.WaitForNetworkIdleAsync(TimeSpan.FromMilliseconds(300), timeout, ct).ConfigureAwait(false);
+                    return idle ? ToolText("Network became idle.") : ToolError("Timed out waiting for network idle.");
+                }
+                if (ms > 0)
+                {
+                    await Task.Delay(ms, ct).ConfigureAwait(false);
+                    return ToolText($"Waited {ms} ms.");
+                }
+                return ToolText("No wait condition specified.");
+            }
+
+            case "browser_press_key":
+            {
+                var key = GetString(args, "key") ?? throw new ArgumentException("Missing 'key' argument.");
+                var selector = GetString(args, "selector") ?? GetString(args, "target") ?? GetString(args, "ref");
+                await _activePage.PressKeyAsync(key, selector, ct).ConfigureAwait(false);
+                return ToolText($"Pressed key '{key}'.");
+            }
+
+            case "browser_hover":
+            {
+                var selector = GetString(args, "selector") ?? GetString(args, "target") ?? GetString(args, "ref")
+                    ?? throw new ArgumentException("Missing 'selector' argument.");
+                var ok = await _activePage.HoverAsync(selector, ct).ConfigureAwait(false);
+                return ok ? ToolText($"Hovered over {selector}.") : ToolError($"Element not found: {selector}");
+            }
+
+            case "browser_scroll":
+            {
+                var dx = (float)GetDouble(args, "deltaX", 0);
+                var dy = (float)GetDouble(args, "deltaY", 0);
+                var selector = GetString(args, "selector") ?? GetString(args, "target") ?? GetString(args, "ref");
+                await _activePage.ScrollAsync(dx, dy, selector, ct).ConfigureAwait(false);
+                return ToolText($"Scrolled by ({dx}, {dy}). Current offset: ({_activePage.ScrollX}, {_activePage.ScrollY}).");
+            }
+
+            case "browser_cookies":
+            {
+                var action = (GetString(args, "action") ?? "list").ToLowerInvariant();
+                Uri? pageUri = Uri.TryCreate(_activePage.Url, UriKind.Absolute, out var u) &&
+                               (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps)
+                    ? u
+                    : null;
+
+                switch (action)
+                {
+                    case "set":
+                    {
+                        var cname = GetString(args, "name") ?? throw new ArgumentException("Missing 'name' argument.");
+                        var cvalue = GetString(args, "value") ?? "";
+                        var domain = GetString(args, "domain") ?? "";
+                        var path = GetString(args, "path") ?? "/";
+                        var secure = GetBool(args, "secure");
+                        var httpOnly = GetBool(args, "httpOnly");
+                        var urlOverride = GetString(args, "url");
+                        Uri? targetUri = !string.IsNullOrWhiteSpace(urlOverride) && Uri.TryCreate(urlOverride, UriKind.Absolute, out var ou)
+                            ? ou
+                            : pageUri;
+                        _context.Cookies.SetCookie(new BrowserCookie(cname, cvalue, domain, path, secure, httpOnly), targetUri);
+                        return ToolText($"Set cookie '{cname}'.");
+                    }
+
+                    case "delete":
+                    {
+                        var cname = GetString(args, "name") ?? throw new ArgumentException("Missing 'name' argument.");
+                        var domain = GetString(args, "domain");
+                        var path = GetString(args, "path");
+                        _context.Cookies.DeleteCookies(cname, domain, path);
+                        return ToolText($"Deleted cookie '{cname}'.");
+                    }
+
+                    case "clear":
+                        _context.Cookies.Clear();
+                        return ToolText("Cleared all cookies.");
+
+                    case "list":
+                    default:
+                    {
+                        var cookies = pageUri is not null
+                            ? _context.Cookies.GetCookies(pageUri)
+                            : _context.Cookies.GetAllCookies();
+                        var arr = new JsonArray();
+                        foreach (var c in cookies)
+                        {
+                            arr.Add((JsonNode?)new JsonObject
+                            {
+                                ["name"] = c.Name,
+                                ["value"] = c.Value,
+                                ["domain"] = c.Domain,
+                                ["path"] = c.Path,
+                                ["secure"] = c.Secure,
+                                ["httpOnly"] = c.HttpOnly
+                            });
+                        }
+                        return ToolText(FormatIndented(arr));
+                    }
+                }
+            }
+
+            case "browser_network":
+            {
+                var limit = GetInt(args, "limit", 50);
+                var logs = _activePage.NetworkLogs;
+                var start = limit > 0 && logs.Count > limit ? logs.Count - limit : 0;
+                var arr = new JsonArray();
+                for (var i = start; i < logs.Count; i++)
+                {
+                    var e = logs[i];
+                    var obj = new JsonObject
+                    {
+                        ["url"] = e.Url,
+                        ["method"] = e.Method,
+                        ["statusCode"] = e.StatusCode,
+                        ["contentType"] = e.ContentType,
+                        ["sizeBytes"] = e.SizeBytes,
+                        ["durationMs"] = e.Duration.TotalMilliseconds,
+                        ["timestamp"] = e.Timestamp.ToString("O")
+                    };
+                    if (e.Error is not null) obj["error"] = e.Error;
+                    arr.Add((JsonNode?)obj);
+                }
+                return ToolText(FormatIndented(arr));
+            }
+
+            case "browser_set_viewport":
+            {
+                var width = GetInt(args, "width", 0);
+                var height = GetInt(args, "height", 0);
+                if (width <= 0 || height <= 0)
+                    throw new ArgumentException("Both 'width' and 'height' must be positive integers.");
+                _activePage.SetViewport(width, height);
+                return ToolText($"Viewport set to {width}x{height}.");
+            }
+
             default:
                 return ToolError($"Unknown tool: {name}");
         }
@@ -427,42 +678,56 @@ public sealed class McpServer : IDisposable
     }
 
     private static JsonArray BuildToolDefinitions() => new(
-        ToolDef("browser_navigate", "Navigate the active tab to a URL (http, https, file, data, about).",
+        (JsonNode?)ToolDef("browser_navigate", "Navigate the active tab to a URL (http, https, file, data, about).",
             Props(("url", "string", "Target URL to navigate to.")), ["url"]),
-        ToolDef("browser_snapshot", "Capture the accessibility tree snapshot with interactive @eN element refs.",
-            Props(("interactive", "boolean", "If true, include only interactive elements.")), []),
-        ToolDef("browser_markdown", "Convert the current page to clean GitHub-Flavored Markdown.",
-            new JsonObject(), []),
-        ToolDef("browser_html", "Get the HTML of the current page or a specific element.",
+        (JsonNode?)ToolDef("browser_snapshot", "Capture the accessibility tree snapshot with interactive @eN element refs.",
+            Props(("interactive", "boolean", "If true, include only interactive elements."), ("diff", "boolean", "If true, return diff from the previous snapshot.")), []),
+        (JsonNode?)ToolDef("browser_markdown", "Convert the current page to clean GitHub-Flavored Markdown.",
+            Props(("mainOnly", "boolean", "If true, extract main article content only (strip nav/header/footer/aside).")), []),
+        (JsonNode?)ToolDef("browser_html", "Get the HTML of the current page or a specific element.",
             Props(("selector", "string", "Optional CSS selector or @eN ref.")), []),
-        ToolDef("browser_text", "Get visible text of the current page or a specific element.",
+        (JsonNode?)ToolDef("browser_text", "Get visible text of the current page or a specific element.",
             Props(("selector", "string", "Optional CSS selector or @eN ref.")), []),
-        ToolDef("browser_links", "Extract all hyperlinks on the current page as JSON.",
+        (JsonNode?)ToolDef("browser_links", "Extract all hyperlinks on the current page as JSON.",
             new JsonObject(), []),
-        ToolDef("browser_click", "Click an element by @eN ref or CSS selector.",
+        (JsonNode?)ToolDef("browser_click", "Click an element by @eN ref or CSS selector.",
             Props(("target", "string", "Element @eN ref or CSS selector.")), ["target"]),
-        ToolDef("browser_fill", "Fill an input or textarea element with text.",
+        (JsonNode?)ToolDef("browser_fill", "Fill an input or textarea element with text.",
             Props(("target", "string", "Element @eN ref or CSS selector."), ("value", "string", "Text value to enter.")), ["target", "value"]),
-        ToolDef("browser_select", "Select an option in a <select> element by value or label.",
+        (JsonNode?)ToolDef("browser_select", "Select an option in a <select> element by value or label.",
             Props(("target", "string", "Element @eN ref or CSS selector."), ("value", "string", "Option value or label.")), ["target", "value"]),
-        ToolDef("browser_eval", "Evaluate JavaScript in the current page context.",
+        (JsonNode?)ToolDef("browser_eval", "Evaluate JavaScript in the current page context.",
             Props(("script", "string", "JavaScript expression or statements to evaluate.")), ["script"]),
-        ToolDef("browser_screenshot", "Render the current page to a PNG image (returned as MCP image block).",
+        (JsonNode?)ToolDef("browser_screenshot", "Render the current page to a PNG image (returned as MCP image block).",
             Props(("fullPage", "boolean", "Capture the full scrollable page."), ("path", "string", "Optional file path to save the PNG.")), []),
-        ToolDef("browser_pdf", "Render the current page to a PDF document.",
+        (JsonNode?)ToolDef("browser_pdf", "Render the current page to a PDF document.",
             Props(("path", "string", "Optional file path to save the PDF.")), []),
-        ToolDef("browser_extract", "Extract structured JSON data using a DotBrowser extraction spec.",
+        (JsonNode?)ToolDef("browser_extract", "Extract structured JSON data using a DotBrowser extraction spec.",
             Props(("spec", "object", "JSON extraction specification mapping field names to selectors or spec objects.")), ["spec"]),
-        ToolDef("browser_back", "Navigate back in session history.",
+        (JsonNode?)ToolDef("browser_back", "Navigate back in session history.",
             new JsonObject(), []),
-        ToolDef("browser_forward", "Navigate forward in session history.",
+        (JsonNode?)ToolDef("browser_forward", "Navigate forward in session history.",
             new JsonObject(), []),
-        ToolDef("browser_reload", "Reload the current page.",
+        (JsonNode?)ToolDef("browser_reload", "Reload the current page.",
             new JsonObject(), []),
-        ToolDef("browser_tabs", "List, open, switch, or close browser tabs.",
+        (JsonNode?)ToolDef("browser_tabs", "List, open, switch, or close browser tabs.",
             Props(("action", "string", "Action: list, new, switch, or close."), ("tabId", "string", "Tab ID for switch/close."), ("url", "string", "Optional URL for new tab.")), []),
-        ToolDef("browser_console", "Retrieve console log messages recorded on the active page.",
-            Props(("clear", "boolean", "Optional flag reserved for clearing logs.")), [])
+        (JsonNode?)ToolDef("browser_console", "Retrieve console log messages recorded on the active page.",
+            Props(("clear", "boolean", "Optional flag reserved for clearing logs.")), []),
+        (JsonNode?)ToolDef("browser_wait", "Wait for a selector, text, network idle, or fixed delay.",
+            Props(("selector", "string", "CSS selector to wait for."), ("text", "string", "Visible text to wait for."), ("networkIdle", "boolean", "Wait until network is idle."), ("ms", "integer", "Fixed delay in milliseconds."), ("timeoutMs", "integer", "Timeout in milliseconds (default 10000).")), []),
+        (JsonNode?)ToolDef("browser_press_key", "Dispatch a key press event on the page or a target element.",
+            Props(("key", "string", "Key name or character (e.g. Enter, Tab, a)."), ("selector", "string", "Optional CSS selector or @eN ref.")), ["key"]),
+        (JsonNode?)ToolDef("browser_hover", "Hover over an element matching a CSS selector or @eN ref.",
+            Props(("selector", "string", "Element CSS selector or @eN ref.")), ["selector"]),
+        (JsonNode?)ToolDef("browser_scroll", "Scroll the viewport or a target element by deltaX/deltaY.",
+            Props(("deltaX", "number", "Horizontal scroll delta in px."), ("deltaY", "number", "Vertical scroll delta in px."), ("selector", "string", "Optional CSS selector or @eN ref.")), []),
+        (JsonNode?)ToolDef("browser_cookies", "List, set, delete, or clear cookies in the browser context.",
+            Props(("action", "string", "Action: list, set, delete, or clear."), ("name", "string", "Cookie name (set/delete)."), ("value", "string", "Cookie value (set)."), ("domain", "string", "Cookie domain."), ("path", "string", "Cookie path."), ("url", "string", "Optional cookie URL."), ("secure", "boolean", "Secure flag."), ("httpOnly", "boolean", "HttpOnly flag.")), []),
+        (JsonNode?)ToolDef("browser_network", "Retrieve recent network request logs for the active page.",
+            Props(("limit", "integer", "Maximum number of recent log entries (default 50).")), []),
+        (JsonNode?)ToolDef("browser_set_viewport", "Resize the active page viewport.",
+            Props(("width", "integer", "Viewport width in pixels."), ("height", "integer", "Viewport height in pixels.")), ["width", "height"])
     );
 
     private static JsonObject ToolDef(string name, string description, JsonObject properties, string[] required)
@@ -502,7 +767,7 @@ public sealed class McpServer : IDisposable
 
     private static JsonObject ToolText(string text) => new()
     {
-        ["content"] = new JsonArray(new JsonObject
+        ["content"] = new JsonArray((JsonNode?)new JsonObject
         {
             ["type"] = "text",
             ["text"] = text
@@ -512,7 +777,7 @@ public sealed class McpServer : IDisposable
 
     private static JsonObject ToolError(string message) => new()
     {
-        ["content"] = new JsonArray(new JsonObject
+        ["content"] = new JsonArray((JsonNode?)new JsonObject
         {
             ["type"] = "text",
             ["text"] = message
@@ -545,7 +810,7 @@ public sealed class McpServer : IDisposable
         {
             node.WriteTo(writer);
         }
-        return System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     private static JsonNode? JsValueToJsonNode(JsValue val, HashSet<JsObject> visited)
@@ -605,4 +870,19 @@ public sealed class McpServer : IDisposable
         }
         return defaultValue;
     }
+
+    private static int GetInt(JsonElement el, string prop, int defaultValue)
+    {
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number)
+        {
+            if (v.TryGetInt32(out var i)) return i;
+            return (int)v.GetDouble();
+        }
+        return defaultValue;
+    }
+
+    private static double GetDouble(JsonElement el, string prop, double defaultValue) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number
+            ? v.GetDouble()
+            : defaultValue;
 }

@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
+using DotBrowser.Core.Dom;
 
 namespace DotBrowser.Core.JavaScript;
 
@@ -14,6 +16,7 @@ public enum JsValueKind
     Array,
     Function,
     NativeFunction,
+    Symbol,
 }
 
 public sealed record JsConsoleEntry(string Level, string Text, DateTimeOffset Timestamp);
@@ -43,6 +46,8 @@ public sealed class JsHostCallbacks
     public Action<string>? SetCookie { get; set; }
     public Action<string>? OnAlert { get; set; }
     public Action? OnDomMutated { get; set; }
+    public Func<DomElement, string, string>? GetComputedStyleProperty { get; set; }
+    public Func<string, bool, Dictionary<string, string>>? GetStorageBucket { get; set; }
 }
 
 public delegate JsValue JsNativeCallback(JsRuntime runtime, JsValue thisArg, JsValue[] args);
@@ -286,10 +291,18 @@ public class JsObject
     {
         foreach (var kv in Properties)
         {
-            if (kv.Value.Enumerable)
+            if (kv.Value.Enumerable && !kv.Key.StartsWith('\0'))
             {
                 yield return kv.Key;
             }
+        }
+    }
+
+    public virtual IEnumerable<string> OwnAllKeys()
+    {
+        foreach (var key in Properties.Keys)
+        {
+            yield return key;
         }
     }
 
@@ -527,6 +540,294 @@ public sealed class JsNativeFunction : JsObject
     }
 }
 
+public sealed class JsSymbol : JsObject
+{
+    private static long _nextId;
+
+    public long Id { get; }
+    public string? Description { get; }
+    public string PropertyKey { get; }
+
+    public JsSymbol(string? description, JsObject? prototype = null)
+        : base(prototype)
+    {
+        Id = Interlocked.Increment(ref _nextId);
+        Description = description;
+        PropertyKey = $"\0sym:{Id}";
+        ClassName = "Symbol";
+        DefineValue("description", description is null ? JsValue.Undefined : JsValue.FromString(description), writable: false, enumerable: false, configurable: true);
+    }
+
+    public override string ToString() => Description is null ? "Symbol()" : $"Symbol({Description})";
+}
+
+public sealed class JsProxy : JsObject
+{
+    public JsObject Target { get; }
+    public JsObject Handler { get; }
+
+    public JsProxy(JsObject target, JsObject handler)
+        : base(target.Prototype)
+    {
+        Target = target;
+        Handler = handler;
+        ClassName = target.ClassName ?? "Proxy";
+    }
+
+    public override JsValue GetProperty(string key, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        var effReceiver = receiver ?? JsValue.FromObject(this);
+        if (runtime is not null)
+        {
+            var trap = Handler.GetProperty("get", runtime);
+            if (trap.IsCallable)
+            {
+                return runtime.Call(trap, JsValue.FromObject(Handler), JsValue.FromObject(Target), runtime.PropertyKeyToJsValue(key), effReceiver);
+            }
+        }
+
+        return Target.GetProperty(key, runtime, effReceiver);
+    }
+
+    public override void SetProperty(string key, JsValue value, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        var effReceiver = receiver ?? JsValue.FromObject(this);
+        if (runtime is not null)
+        {
+            var trap = Handler.GetProperty("set", runtime);
+            if (trap.IsCallable)
+            {
+                runtime.Call(trap, JsValue.FromObject(Handler), JsValue.FromObject(Target), runtime.PropertyKeyToJsValue(key), value, effReceiver);
+                return;
+            }
+        }
+
+        Target.SetProperty(key, value, runtime, effReceiver);
+    }
+
+    public override bool HasProperty(string key) => Target.HasProperty(key);
+
+    public bool HasPropertyWithRuntime(string key, JsRuntime runtime)
+    {
+        var trap = Handler.GetProperty("has", runtime);
+        if (trap.IsCallable)
+        {
+            return runtime.Call(trap, JsValue.FromObject(Handler), JsValue.FromObject(Target), runtime.PropertyKeyToJsValue(key)).ToBoolean();
+        }
+
+        return Target.HasProperty(key);
+    }
+
+    public override bool HasOwnProperty(string key) => Target.HasOwnProperty(key);
+
+    public override bool DeleteProperty(string key) => Target.DeleteProperty(key);
+
+    public bool DeletePropertyWithRuntime(string key, JsRuntime runtime)
+    {
+        var trap = Handler.GetProperty("deleteProperty", runtime);
+        if (trap.IsCallable)
+        {
+            return runtime.Call(trap, JsValue.FromObject(Handler), JsValue.FromObject(Target), runtime.PropertyKeyToJsValue(key)).ToBoolean();
+        }
+
+        return Target.DeleteProperty(key);
+    }
+
+    public override IEnumerable<string> OwnEnumerableKeys() => Target.OwnEnumerableKeys();
+    public override IEnumerable<string> OwnAllKeys() => Target.OwnAllKeys();
+}
+
+public sealed class JsArrayBuffer : JsObject
+{
+    public byte[] Data { get; }
+    public int ByteLength => Data.Length;
+
+    public JsArrayBuffer(int byteLength, JsObject? prototype = null)
+        : base(prototype)
+    {
+        Data = new byte[Math.Max(0, byteLength)];
+        ClassName = "ArrayBuffer";
+    }
+
+    public JsArrayBuffer(byte[] data, JsObject? prototype = null)
+        : base(prototype)
+    {
+        Data = data;
+        ClassName = "ArrayBuffer";
+    }
+
+    public override JsValue GetProperty(string key, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        if (key == "byteLength") return JsValue.FromNumber(Data.Length);
+        return base.GetProperty(key, runtime, receiver);
+    }
+}
+
+public enum JsTypedArrayKind
+{
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+public sealed class JsTypedArray : JsObject
+{
+    public JsTypedArrayKind ElementKind { get; }
+    public JsArrayBuffer Buffer { get; }
+    public int ByteOffset { get; }
+    public int Length { get; }
+    public int BytesPerElement { get; }
+    public int ByteLength => Length * BytesPerElement;
+
+    public JsTypedArray(JsTypedArrayKind kind, JsArrayBuffer buffer, int byteOffset, int length, JsObject? prototype = null)
+        : base(prototype)
+    {
+        ElementKind = kind;
+        Buffer = buffer;
+        BytesPerElement = GetBytesPerElement(kind);
+        ByteOffset = Math.Clamp(byteOffset, 0, buffer.ByteLength);
+        Length = Math.Clamp(length, 0, Math.Max(0, (buffer.ByteLength - ByteOffset) / BytesPerElement));
+        ClassName = kind switch
+        {
+            JsTypedArrayKind.Int8 => "Int8Array",
+            JsTypedArrayKind.Uint8 => "Uint8Array",
+            JsTypedArrayKind.Uint8Clamped => "Uint8ClampedArray",
+            JsTypedArrayKind.Int16 => "Int16Array",
+            JsTypedArrayKind.Uint16 => "Uint16Array",
+            JsTypedArrayKind.Int32 => "Int32Array",
+            JsTypedArrayKind.Uint32 => "Uint32Array",
+            JsTypedArrayKind.Float32 => "Float32Array",
+            JsTypedArrayKind.Float64 => "Float64Array",
+            _ => "TypedArray",
+        };
+    }
+
+    public static int GetBytesPerElement(JsTypedArrayKind kind) => kind switch
+    {
+        JsTypedArrayKind.Int8 or JsTypedArrayKind.Uint8 or JsTypedArrayKind.Uint8Clamped => 1,
+        JsTypedArrayKind.Int16 or JsTypedArrayKind.Uint16 => 2,
+        JsTypedArrayKind.Int32 or JsTypedArrayKind.Uint32 or JsTypedArrayKind.Float32 => 4,
+        JsTypedArrayKind.Float64 => 8,
+        _ => 1,
+    };
+
+    public double GetElement(int index)
+    {
+        if (index < 0 || index >= Length) return double.NaN;
+        var span = Buffer.Data.AsSpan(ByteOffset + index * BytesPerElement, BytesPerElement);
+        return ElementKind switch
+        {
+            JsTypedArrayKind.Int8 => unchecked((sbyte)span[0]),
+            JsTypedArrayKind.Uint8 or JsTypedArrayKind.Uint8Clamped => span[0],
+            JsTypedArrayKind.Int16 => BinaryPrimitives.ReadInt16LittleEndian(span),
+            JsTypedArrayKind.Uint16 => BinaryPrimitives.ReadUInt16LittleEndian(span),
+            JsTypedArrayKind.Int32 => BinaryPrimitives.ReadInt32LittleEndian(span),
+            JsTypedArrayKind.Uint32 => BinaryPrimitives.ReadUInt32LittleEndian(span),
+            JsTypedArrayKind.Float32 => BinaryPrimitives.ReadSingleLittleEndian(span),
+            JsTypedArrayKind.Float64 => BinaryPrimitives.ReadDoubleLittleEndian(span),
+            _ => 0,
+        };
+    }
+
+    public void SetElement(int index, double value)
+    {
+        if (index < 0 || index >= Length) return;
+        var span = Buffer.Data.AsSpan(ByteOffset + index * BytesPerElement, BytesPerElement);
+        switch (ElementKind)
+        {
+            case JsTypedArrayKind.Int8:
+                span[0] = unchecked((byte)(sbyte)(double.IsFinite(value) ? (long)Math.Truncate(value) : 0));
+                break;
+            case JsTypedArrayKind.Uint8:
+                span[0] = unchecked((byte)(double.IsFinite(value) ? (long)Math.Truncate(value) : 0));
+                break;
+            case JsTypedArrayKind.Uint8Clamped:
+                span[0] = double.IsNaN(value) ? (byte)0 : (byte)Math.Clamp(Math.Round(value), 0, 255);
+                break;
+            case JsTypedArrayKind.Int16:
+                BinaryPrimitives.WriteInt16LittleEndian(span, unchecked((short)(double.IsFinite(value) ? (long)Math.Truncate(value) : 0)));
+                break;
+            case JsTypedArrayKind.Uint16:
+                BinaryPrimitives.WriteUInt16LittleEndian(span, unchecked((ushort)(double.IsFinite(value) ? (long)Math.Truncate(value) : 0)));
+                break;
+            case JsTypedArrayKind.Int32:
+                BinaryPrimitives.WriteInt32LittleEndian(span, unchecked((int)(double.IsFinite(value) ? (long)Math.Truncate(value) : 0)));
+                break;
+            case JsTypedArrayKind.Uint32:
+                BinaryPrimitives.WriteUInt32LittleEndian(span, unchecked((uint)(double.IsFinite(value) ? (long)Math.Truncate(value) : 0)));
+                break;
+            case JsTypedArrayKind.Float32:
+                BinaryPrimitives.WriteSingleLittleEndian(span, (float)value);
+                break;
+            case JsTypedArrayKind.Float64:
+                BinaryPrimitives.WriteDoubleLittleEndian(span, value);
+                break;
+        }
+    }
+
+    public byte[] ToByteArrayCopy()
+    {
+        var copy = new byte[ByteLength];
+        System.Buffer.BlockCopy(Buffer.Data, ByteOffset, copy, 0, ByteLength);
+        return copy;
+    }
+
+    public override JsValue GetProperty(string key, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        switch (key)
+        {
+            case "length": return JsValue.FromNumber(Length);
+            case "byteLength": return JsValue.FromNumber(ByteLength);
+            case "byteOffset": return JsValue.FromNumber(ByteOffset);
+            case "BYTES_PER_ELEMENT": return JsValue.FromNumber(BytesPerElement);
+            case "buffer": return JsValue.FromObject(Buffer);
+        }
+
+        if (JsArray.TryParseArrayIndex(key, out var idx))
+        {
+            return idx < Length ? JsValue.FromNumber(GetElement(idx)) : JsValue.Undefined;
+        }
+
+        return base.GetProperty(key, runtime, receiver);
+    }
+
+    public override void SetProperty(string key, JsValue value, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        if (JsArray.TryParseArrayIndex(key, out var idx))
+        {
+            if (idx < Length) SetElement(idx, value.ToNumber());
+            return;
+        }
+
+        base.SetProperty(key, value, runtime, receiver);
+    }
+
+    public override bool HasOwnProperty(string key)
+    {
+        if (JsArray.TryParseArrayIndex(key, out var idx)) return idx < Length;
+        return base.HasOwnProperty(key);
+    }
+
+    public override IEnumerable<string> OwnEnumerableKeys()
+    {
+        for (var i = 0; i < Length; i++)
+        {
+            yield return i.ToString(CultureInfo.InvariantCulture);
+        }
+
+        foreach (var k in base.OwnEnumerableKeys())
+        {
+            yield return k;
+        }
+    }
+}
+
 public readonly struct JsValue : IEquatable<JsValue>
 {
     public JsValueKind Kind { get; }
@@ -582,8 +883,16 @@ public readonly struct JsValue : IEquatable<JsValue>
             return FromNativeFunction(nfn);
         }
 
+        if (obj is JsSymbol sym)
+        {
+            return FromSymbol(sym);
+        }
+
         return new JsValue(JsValueKind.Object, false, 0, null, obj);
     }
+
+    public static JsValue FromSymbol(JsSymbol sym) =>
+        new(JsValueKind.Symbol, false, 0, null, sym);
 
     public static JsValue FromArray(JsArray? arr) =>
         arr is null ? Null : new JsValue(JsValueKind.Array, false, 0, null, arr);
@@ -605,14 +914,19 @@ public readonly struct JsValue : IEquatable<JsValue>
     public bool IsString => Kind == JsValueKind.String;
     public bool IsObject => Kind == JsValueKind.Object;
     public bool IsArray => Kind == JsValueKind.Array;
+    public bool IsSymbol => Kind == JsValueKind.Symbol;
     public bool IsFunction => Kind is JsValueKind.Function or JsValueKind.NativeFunction;
-    public bool IsCallable => IsFunction;
-    public bool IsPrimitive => Kind is JsValueKind.Undefined or JsValueKind.Null or JsValueKind.Boolean or JsValueKind.Number or JsValueKind.String;
+    public bool IsCallable => IsFunction || (ObjectValue is JsProxy p && FromObject(p.Target).IsCallable);
+    public bool IsPrimitive => Kind is JsValueKind.Undefined or JsValueKind.Null or JsValueKind.Boolean or JsValueKind.Number or JsValueKind.String or JsValueKind.Symbol;
 
     public JsArray? ArrayValue => ObjectValue as JsArray;
     public JsFunction? FunctionValue => ObjectValue as JsFunction;
     public JsNativeFunction? NativeFunctionValue => ObjectValue as JsNativeFunction;
-    public JsObject? AsObject => ObjectValue;
+    public JsSymbol? SymbolValue => ObjectValue as JsSymbol;
+    public JsObject? AsObject => Kind == JsValueKind.Symbol ? null : ObjectValue;
+
+    public string ToPropertyKey() =>
+        Kind == JsValueKind.Symbol && ObjectValue is JsSymbol sym ? sym.PropertyKey : ToJsString();
 
     public bool ToBoolean() => Kind switch
     {
@@ -733,6 +1047,7 @@ public readonly struct JsValue : IEquatable<JsValue>
         JsValueKind.Array => FormatArray((JsArray)ObjectValue!),
         JsValueKind.Function => $"function {((JsFunction)ObjectValue!).Name}() {{ [code] }}",
         JsValueKind.NativeFunction => $"function {((JsNativeFunction)ObjectValue!).Name}() {{ [native code] }}",
+        JsValueKind.Symbol => ((JsSymbol)ObjectValue!).ToString(),
         JsValueKind.Object => FormatObject(ObjectValue!),
         _ => string.Empty,
     };
@@ -824,8 +1139,9 @@ public readonly struct JsValue : IEquatable<JsValue>
         JsValueKind.Boolean => "boolean",
         JsValueKind.Number => "number",
         JsValueKind.String => "string",
+        JsValueKind.Symbol => "symbol",
         JsValueKind.Function or JsValueKind.NativeFunction => "function",
-        _ => "object",
+        _ => IsCallable ? "function" : "object",
     };
 
     public static bool StrictEquals(JsValue a, JsValue b)
