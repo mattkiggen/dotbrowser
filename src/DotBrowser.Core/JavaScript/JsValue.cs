@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using DotBrowser.Core.Dom;
 
@@ -101,16 +102,189 @@ public sealed class JsPropertyDescriptor
     public bool IsAccessor => Getter.HasValue || Setter.HasValue;
 }
 
+internal sealed class JsVmCell
+{
+    public JsValue Value;
+    public bool IsConst;
+
+    public JsVmCell(JsValue value, bool isConst = false)
+    {
+        Value = value;
+        IsConst = isConst;
+    }
+}
+
 public class JsObject
 {
-    public Dictionary<string, JsPropertyDescriptor> Properties { get; } = new(StringComparer.Ordinal);
-    public JsObject? Prototype { get; set; }
+    private JsShape? _shape;
+    private JsValue[]? _slots;
+    private Dictionary<string, JsPropertyDescriptor>? _dict;
+    private JsObject? _prototype;
+
+    internal bool IsPrototypeObject { get; set; }
+
+    public Dictionary<string, JsPropertyDescriptor> Properties => _dict ?? ConvertToDictionaryMode();
+
+    public JsObject? Prototype
+    {
+        get => _prototype;
+        set
+        {
+            if (!ReferenceEquals(_prototype, value))
+            {
+                _prototype = value;
+                if (value is not null && !value.IsPrototypeObject)
+                {
+                    value.IsPrototypeObject = true;
+                }
+
+                JsShape.BumpProtoVersion();
+            }
+        }
+    }
+
     public object? NativeHost { get; set; }
     public string? ClassName { get; set; }
 
     public JsObject(JsObject? prototype = null)
     {
-        Prototype = prototype;
+        _prototype = prototype;
+        if (prototype is not null && !prototype.IsPrototypeObject)
+        {
+            prototype.IsPrototypeObject = true;
+        }
+
+        if (GetType() == typeof(JsObject))
+        {
+            _shape = JsShape.Empty;
+            _slots = [];
+        }
+        else
+        {
+            _dict = new Dictionary<string, JsPropertyDescriptor>(StringComparer.Ordinal);
+        }
+    }
+
+    internal int FastShapeId
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _shape is { } s ? s.ShapeId : 0;
+    }
+
+    internal JsShape? FastShape
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _shape;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal JsValue FastGetSlot(int slot) => _slots![slot];
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void FastSetSlot(int slot, JsValue value)
+    {
+        _slots![slot] = value;
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryFastTransitionSet(JsShape targetShape, int slot, JsValue value)
+    {
+        var currentShape = _shape;
+        if (currentShape is null || !ReferenceEquals(targetShape.Parent, currentShape) || slot != currentShape.SlotCount)
+        {
+            return false;
+        }
+
+        var slots = _slots!;
+        if ((uint)slot >= (uint)slots.Length)
+        {
+            var newCap = slots.Length == 0 ? 4 : slots.Length * 2;
+            var grown = new JsValue[newCap];
+            if (slot > 0)
+            {
+                Array.Copy(slots, grown, slot);
+            }
+
+            slots = grown;
+            _slots = slots;
+        }
+
+        slots[slot] = value;
+        _shape = targetShape;
+
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetOwnDescriptor(string key, out JsPropertyDescriptor? desc)
+    {
+        var shape = _shape;
+        if (shape is not null)
+        {
+            if (shape.TryGetSlot(key, out var slot))
+            {
+                desc = new JsPropertyDescriptor
+                {
+                    Value = _slots![slot],
+                    Writable = true,
+                    Enumerable = true,
+                    Configurable = true,
+                };
+                return true;
+            }
+
+            desc = null;
+            return false;
+        }
+
+        return _dict!.TryGetValue(key, out desc);
+    }
+
+    private Dictionary<string, JsPropertyDescriptor> ConvertToDictionaryMode()
+    {
+        if (_dict is not null)
+        {
+            return _dict;
+        }
+
+        var shape = _shape;
+        var slots = _slots;
+        var capacity = shape is not null ? shape.SlotCount : 0;
+        var dict = new Dictionary<string, JsPropertyDescriptor>(capacity, StringComparer.Ordinal);
+        if (shape is not null && slots is not null)
+        {
+            var keys = shape.RawKeys;
+            for (var i = 0; i < keys.Length; i++)
+            {
+                dict[keys[i]] = new JsPropertyDescriptor
+                {
+                    Value = slots[i],
+                    Writable = true,
+                    Enumerable = true,
+                    Configurable = true,
+                };
+            }
+        }
+
+        _dict = dict;
+        _shape = null;
+        _slots = null;
+
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
+
+        return dict;
     }
 
     public JsValue this[string key]
@@ -122,16 +296,24 @@ public class JsObject
     public virtual JsValue GetProperty(string key, JsRuntime? runtime = null, JsValue? receiver = null)
     {
         var current = this;
-        var effectiveReceiver = receiver ?? JsValue.FromObject(this);
+        var effectiveReceiver = receiver;
         while (current is not null)
         {
-            if (current.Properties.TryGetValue(key, out var desc))
+            var shape = current._shape;
+            if (shape is not null)
+            {
+                if (shape.TryGetSlot(key, out var slot))
+                {
+                    return current._slots![slot];
+                }
+            }
+            else if (current._dict!.TryGetValue(key, out var desc))
             {
                 if (desc.IsAccessor)
                 {
                     if (desc.Getter is { IsCallable: true } getter && runtime is not null)
                     {
-                        return runtime.Call(getter, effectiveReceiver);
+                        return runtime.Call(getter, effectiveReceiver ?? JsValue.FromObject(this));
                     }
 
                     return JsValue.Undefined;
@@ -140,7 +322,7 @@ public class JsObject
                 return desc.Value;
             }
 
-            current = current.Prototype;
+            current = current._prototype;
         }
 
         return JsValue.Undefined;
@@ -148,15 +330,27 @@ public class JsObject
 
     public virtual void SetProperty(string key, JsValue value, JsRuntime? runtime = null, JsValue? receiver = null)
     {
-        var effectiveReceiver = receiver ?? JsValue.FromObject(this);
+        var ownShape = _shape;
+        if (ownShape is not null)
+        {
+            if (ownShape.TryGetSlot(key, out var slot))
+            {
+                _slots![slot] = value;
+                if (IsPrototypeObject)
+                {
+                    JsShape.BumpProtoVersion();
+                }
 
-        if (Properties.TryGetValue(key, out var ownDesc))
+                return;
+            }
+        }
+        else if (_dict!.TryGetValue(key, out var ownDesc))
         {
             if (ownDesc.IsAccessor)
             {
                 if (ownDesc.Setter is { IsCallable: true } setter && runtime is not null)
                 {
-                    runtime.Call(setter, effectiveReceiver, value);
+                    runtime.Call(setter, receiver ?? JsValue.FromObject(this), value);
                 }
 
                 return;
@@ -165,22 +359,34 @@ public class JsObject
             if (ownDesc.Writable)
             {
                 ownDesc.Value = value;
+                if (IsPrototypeObject)
+                {
+                    JsShape.BumpProtoVersion();
+                }
             }
 
             return;
         }
 
-        // Check prototype chain for setter accessor
-        var proto = Prototype;
+        // Check prototype chain for setter accessor or non-writable data property
+        var proto = _prototype;
         while (proto is not null)
         {
-            if (proto.Properties.TryGetValue(key, out var protoDesc))
+            var pShape = proto._shape;
+            if (pShape is not null)
+            {
+                if (pShape.TryGetSlot(key, out _))
+                {
+                    break;
+                }
+            }
+            else if (proto._dict!.TryGetValue(key, out var protoDesc))
             {
                 if (protoDesc.IsAccessor)
                 {
                     if (protoDesc.Setter is { IsCallable: true } setter && runtime is not null)
                     {
-                        runtime.Call(setter, effectiveReceiver, value);
+                        runtime.Call(setter, receiver ?? JsValue.FromObject(this), value);
                     }
 
                     return;
@@ -194,19 +400,32 @@ public class JsObject
                 break;
             }
 
-            proto = proto.Prototype;
+            proto = proto._prototype;
         }
 
-        Properties[key] = new JsPropertyDescriptor
+        if (ownShape is not null)
+        {
+            var nextShape = ownShape.GetOrAddTransition(key, out var newSlot);
+            TryFastTransitionSet(nextShape, newSlot, value);
+            return;
+        }
+
+        _dict![key] = new JsPropertyDescriptor
         {
             Value = value,
             Writable = true,
             Enumerable = true,
             Configurable = true,
         };
+
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
     }
 
-    public virtual bool HasOwnProperty(string key) => Properties.ContainsKey(key);
+    public virtual bool HasOwnProperty(string key) =>
+        _shape is { } shape ? shape.TryGetSlot(key, out _) : _dict!.ContainsKey(key);
 
     public virtual bool HasProperty(string key)
     {
@@ -218,7 +437,7 @@ public class JsObject
                 return true;
             }
 
-            current = current.Prototype;
+            current = current._prototype;
         }
 
         return false;
@@ -226,14 +445,32 @@ public class JsObject
 
     public virtual bool DeleteProperty(string key)
     {
-        if (Properties.TryGetValue(key, out var desc))
+        var shape = _shape;
+        if (shape is not null)
+        {
+            if (!shape.TryGetSlot(key, out _))
+            {
+                return true;
+            }
+
+            var dict = ConvertToDictionaryMode();
+            return dict.Remove(key);
+        }
+
+        if (_dict!.TryGetValue(key, out var desc))
         {
             if (!desc.Configurable)
             {
                 return false;
             }
 
-            return Properties.Remove(key);
+            var removed = _dict.Remove(key);
+            if (removed && IsPrototypeObject)
+            {
+                JsShape.BumpProtoVersion();
+            }
+
+            return removed;
         }
 
         return true;
@@ -241,7 +478,34 @@ public class JsObject
 
     public void DefineProperty(string key, JsPropertyDescriptor descriptor)
     {
-        Properties[key] = descriptor;
+        if (!descriptor.IsAccessor && descriptor.Writable && descriptor.Enumerable && descriptor.Configurable)
+        {
+            var shape = _shape;
+            if (shape is not null)
+            {
+                if (shape.TryGetSlot(key, out var slot))
+                {
+                    _slots![slot] = descriptor.Value;
+                    if (IsPrototypeObject)
+                    {
+                        JsShape.BumpProtoVersion();
+                    }
+
+                    return;
+                }
+
+                var nextShape = shape.GetOrAddTransition(key, out var newSlot);
+                TryFastTransitionSet(nextShape, newSlot, descriptor.Value);
+                return;
+            }
+        }
+
+        var dict = ConvertToDictionaryMode();
+        dict[key] = descriptor;
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
     }
 
     public void DefineValue(
@@ -251,24 +515,65 @@ public class JsObject
         bool enumerable = true,
         bool configurable = true)
     {
-        Properties[key] = new JsPropertyDescriptor
+        if (writable && enumerable && configurable)
+        {
+            var shape = _shape;
+            if (shape is not null)
+            {
+                if (shape.TryGetSlot(key, out var slot))
+                {
+                    _slots![slot] = value;
+                    if (IsPrototypeObject)
+                    {
+                        JsShape.BumpProtoVersion();
+                    }
+
+                    return;
+                }
+
+                var nextShape = shape.GetOrAddTransition(key, out var newSlot);
+                TryFastTransitionSet(nextShape, newSlot, value);
+                return;
+            }
+        }
+
+        var dict = ConvertToDictionaryMode();
+        dict[key] = new JsPropertyDescriptor
         {
             Value = value,
             Writable = writable,
             Enumerable = enumerable,
             Configurable = configurable,
         };
+
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
     }
 
     public void DefineMethod(string key, JsNativeCallback callback, bool enumerable = false)
     {
-        Properties[key] = new JsPropertyDescriptor
+        var fn = JsValue.FromNativeFunction(new JsNativeFunction(key, callback) { IsConstructor = false });
+        if (enumerable)
         {
-            Value = JsValue.FromNativeFunction(new JsNativeFunction(key, callback) { IsConstructor = false }),
+            DefineValue(key, fn, writable: true, enumerable: true, configurable: true);
+            return;
+        }
+
+        var dict = ConvertToDictionaryMode();
+        dict[key] = new JsPropertyDescriptor
+        {
+            Value = fn,
             Writable = true,
-            Enumerable = enumerable,
+            Enumerable = false,
             Configurable = true,
         };
+
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
     }
 
     public void DefineAccessor(
@@ -278,18 +583,40 @@ public class JsObject
         bool enumerable = true,
         bool configurable = true)
     {
-        Properties[key] = new JsPropertyDescriptor
+        var dict = ConvertToDictionaryMode();
+        dict[key] = new JsPropertyDescriptor
         {
             Getter = getter is not null ? JsValue.FromNativeFunction(new JsNativeFunction($"get {key}", getter) { IsConstructor = false }) : null,
             Setter = setter is not null ? JsValue.FromNativeFunction(new JsNativeFunction($"set {key}", setter) { IsConstructor = false }) : null,
             Enumerable = enumerable,
             Configurable = configurable,
         };
+
+        if (IsPrototypeObject)
+        {
+            JsShape.BumpProtoVersion();
+        }
     }
 
     public virtual IEnumerable<string> OwnEnumerableKeys()
     {
-        foreach (var kv in Properties)
+        var shape = _shape;
+        if (shape is not null)
+        {
+            var keys = shape.RawKeys;
+            for (var i = 0; i < keys.Length; i++)
+            {
+                var key = keys[i];
+                if (!key.StartsWith('\0'))
+                {
+                    yield return key;
+                }
+            }
+
+            yield break;
+        }
+
+        foreach (var kv in _dict!)
         {
             if (kv.Value.Enumerable && !kv.Key.StartsWith('\0'))
             {
@@ -300,7 +627,19 @@ public class JsObject
 
     public virtual IEnumerable<string> OwnAllKeys()
     {
-        foreach (var key in Properties.Keys)
+        var shape = _shape;
+        if (shape is not null)
+        {
+            var keys = shape.RawKeys;
+            for (var i = 0; i < keys.Length; i++)
+            {
+                yield return keys[i];
+            }
+
+            yield break;
+        }
+
+        foreach (var key in _dict!.Keys)
         {
             yield return key;
         }
@@ -320,7 +659,7 @@ public class JsObject
                 }
             }
 
-            current = current.Prototype;
+            current = current._prototype;
         }
     }
 }
@@ -477,6 +816,8 @@ public sealed class JsFunction : JsObject
     public JsValue? SuperClass { get; set; }
     public JsValue? BoundThis { get; set; }
     public JsValue[]? BoundArgs { get; set; }
+    internal object? CompiledChunk { get; set; }
+    internal JsVmCell[]? Upvalues { get; set; }
 
     internal JsFunction(
         string name,

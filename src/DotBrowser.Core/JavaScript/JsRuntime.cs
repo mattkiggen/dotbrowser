@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using DotBrowser.Core.Css;
 using DotBrowser.Core.Dom;
+using DotBrowser.Core.JavaScript.Vm;
 
 namespace DotBrowser.Core.JavaScript;
 
@@ -88,6 +89,36 @@ public sealed class JsEnvironment
     public void DefineLet(string name, JsValue value, bool isConst = false)
     {
         _bindings[name] = new JsBinding(value, isConst);
+    }
+
+    internal int OwnBindingCount => _bindings.Count;
+
+    internal bool TryGetOwnBinding(string name, out JsValue value)
+    {
+        if (_bindings.TryGetValue(name, out var binding))
+        {
+            value = binding.Value;
+            return true;
+        }
+
+        value = JsValue.Undefined;
+        return false;
+    }
+
+    internal bool TrySetOwnBinding(string name, JsValue value, JsRuntime runtime)
+    {
+        if (_bindings.TryGetValue(name, out var binding))
+        {
+            if (binding.IsConst)
+            {
+                throw runtime.CreateJsException("TypeError", $"Assignment to constant variable '{name}'.");
+            }
+
+            binding.Value = value;
+            return true;
+        }
+
+        return false;
     }
 
     public bool TryGet(string name, JsRuntime runtime, out JsValue value)
@@ -349,6 +380,9 @@ public sealed class JsRuntime
 {
     private const int MaxCallDepth = 512;
     private const int MaxTimers = 1024;
+    private const int MaxScriptCacheEntries = 256;
+
+    public bool UseBytecodeVm { get; set; } = true;
 
     public JsObject GlobalObject { get; }
     public JsEnvironment GlobalEnvironment { get; }
@@ -389,40 +423,43 @@ public sealed class JsRuntime
     private readonly Dictionary<string, JsSymbol> _globalSymbolsByKey = new(StringComparer.Ordinal);
     private readonly Dictionary<JsSymbol, string> _globalSymbolKeys = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, JsSymbol> _symbolsByPropKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsBytecodeChunk> _scriptCache = new(StringComparer.Ordinal);
+    private readonly BytecodeVm _vm;
 
     public JsRuntime(JsHostCallbacks? host = null, int maxSteps = 500_000)
     {
         Host = host ?? new JsHostCallbacks();
         MaxSteps = maxSteps;
 
-        ObjectPrototype = new JsObject(null) { ClassName = "Object" };
-        FunctionPrototype = new JsObject(ObjectPrototype) { ClassName = "Function" };
-        ArrayPrototype = new JsObject(ObjectPrototype) { ClassName = "Array" };
-        StringPrototype = new JsObject(ObjectPrototype) { ClassName = "String" };
-        NumberPrototype = new JsObject(ObjectPrototype) { ClassName = "Number" };
-        BooleanPrototype = new JsObject(ObjectPrototype) { ClassName = "Boolean" };
-        RegExpPrototype = new JsObject(ObjectPrototype) { ClassName = "RegExp" };
-        DatePrototype = new JsObject(ObjectPrototype) { ClassName = "Date" };
-        ErrorPrototype = new JsObject(ObjectPrototype) { ClassName = "Error" };
-        PromisePrototype = new JsObject(ObjectPrototype) { ClassName = "Promise" };
-        MapPrototype = new JsObject(ObjectPrototype) { ClassName = "Map" };
-        SetPrototype = new JsObject(ObjectPrototype) { ClassName = "Set" };
-        SymbolPrototype = new JsObject(ObjectPrototype) { ClassName = "Symbol" };
-        ArrayBufferPrototype = new JsObject(ObjectPrototype) { ClassName = "ArrayBuffer" };
-        TypedArrayPrototype = new JsObject(ObjectPrototype) { ClassName = "TypedArray" };
-        HeadersPrototype = new JsObject(ObjectPrototype) { ClassName = "Headers" };
-        FormDataPrototype = new JsObject(ObjectPrototype) { ClassName = "FormData" };
-        AbortSignalPrototype = new JsObject(ObjectPrototype) { ClassName = "AbortSignal" };
+        ObjectPrototype = new JsObject(null) { ClassName = "Object", IsPrototypeObject = true };
+        FunctionPrototype = new JsObject(ObjectPrototype) { ClassName = "Function", IsPrototypeObject = true };
+        ArrayPrototype = new JsObject(ObjectPrototype) { ClassName = "Array", IsPrototypeObject = true };
+        StringPrototype = new JsObject(ObjectPrototype) { ClassName = "String", IsPrototypeObject = true };
+        NumberPrototype = new JsObject(ObjectPrototype) { ClassName = "Number", IsPrototypeObject = true };
+        BooleanPrototype = new JsObject(ObjectPrototype) { ClassName = "Boolean", IsPrototypeObject = true };
+        RegExpPrototype = new JsObject(ObjectPrototype) { ClassName = "RegExp", IsPrototypeObject = true };
+        DatePrototype = new JsObject(ObjectPrototype) { ClassName = "Date", IsPrototypeObject = true };
+        ErrorPrototype = new JsObject(ObjectPrototype) { ClassName = "Error", IsPrototypeObject = true };
+        PromisePrototype = new JsObject(ObjectPrototype) { ClassName = "Promise", IsPrototypeObject = true };
+        MapPrototype = new JsObject(ObjectPrototype) { ClassName = "Map", IsPrototypeObject = true };
+        SetPrototype = new JsObject(ObjectPrototype) { ClassName = "Set", IsPrototypeObject = true };
+        SymbolPrototype = new JsObject(ObjectPrototype) { ClassName = "Symbol", IsPrototypeObject = true };
+        ArrayBufferPrototype = new JsObject(ObjectPrototype) { ClassName = "ArrayBuffer", IsPrototypeObject = true };
+        TypedArrayPrototype = new JsObject(ObjectPrototype) { ClassName = "TypedArray", IsPrototypeObject = true };
+        HeadersPrototype = new JsObject(ObjectPrototype) { ClassName = "Headers", IsPrototypeObject = true };
+        FormDataPrototype = new JsObject(ObjectPrototype) { ClassName = "FormData", IsPrototypeObject = true };
+        AbortSignalPrototype = new JsObject(ObjectPrototype) { ClassName = "AbortSignal", IsPrototypeObject = true };
 
         GlobalObject = new JsObject(ObjectPrototype) { ClassName = "Window" };
         GlobalEnvironment = new JsEnvironment(parent: null, isFunctionScope: true, globalObject: GlobalObject);
+        _vm = new BytecodeVm(this);
 
         RegisterBuiltins();
     }
 
     public void ResetSteps() => StepCount = 0;
 
-    private void TickStep()
+    internal void TickStep()
     {
         if (++StepCount > MaxSteps)
         {
@@ -438,6 +475,24 @@ public sealed class JsRuntime
         }
 
         StepCount = 0;
+        if (UseBytecodeVm)
+        {
+            if (!_scriptCache.TryGetValue(code, out var chunk))
+            {
+                var vmParser = new JsParser(code);
+                var vmProgram = vmParser.ParseProgram();
+                chunk = BytecodeCompiler.CompileScript(vmProgram);
+                if (_scriptCache.Count >= MaxScriptCacheEntries)
+                {
+                    _scriptCache.Clear();
+                }
+
+                _scriptCache[code] = chunk;
+            }
+
+            return _vm.ExecuteScript(chunk);
+        }
+
         var parser = new JsParser(code);
         var program = parser.ParseProgram();
         HoistDeclarations(program, GlobalEnvironment);
@@ -463,6 +518,36 @@ public sealed class JsRuntime
         }
 
         return lastValue;
+    }
+
+    internal JsExecResult ExecStmtFallback(JsStmt stmt, JsEnvironment env) => ExecStmt(stmt, env);
+
+    internal JsValue EvalExprFallback(JsExpr expr, JsEnvironment env) => EvalExpr(expr, env);
+
+    internal void DefineAccessorOnObject(JsObject target, string key, JsValue fnVal, bool isGetter, bool enumerable)
+    {
+        if (!target.TryGetOwnDescriptor(key, out var existing) || existing is null || !existing.IsAccessor)
+        {
+            var desc = new JsPropertyDescriptor
+            {
+                Getter = isGetter ? fnVal : null,
+                Setter = isGetter ? null : fnVal,
+                Enumerable = enumerable,
+                Configurable = true,
+            };
+            target.DefineProperty(key, desc);
+        }
+        else
+        {
+            var desc = new JsPropertyDescriptor
+            {
+                Getter = isGetter ? fnVal : existing.Getter,
+                Setter = isGetter ? existing.Setter : fnVal,
+                Enumerable = existing.Enumerable,
+                Configurable = existing.Configurable,
+            };
+            target.DefineProperty(key, desc);
+        }
     }
 
     public void EnqueueMicrotask(Action action) => _microtasks.Enqueue(action);
@@ -1456,23 +1541,11 @@ public sealed class JsRuntime
                     var val = EvalExpr(prop.Value, env);
                     if (prop.Kind == JsPropKind.Get)
                     {
-                        if (!obj.Properties.TryGetValue(key, out var desc) || !desc.IsAccessor)
-                        {
-                            desc = new JsPropertyDescriptor { Enumerable = true, Configurable = true };
-                            obj.Properties[key] = desc;
-                        }
-
-                        desc.Getter = val;
+                        DefineAccessorOnObject(obj, key, val, isGetter: true, enumerable: true);
                     }
                     else if (prop.Kind == JsPropKind.Set)
                     {
-                        if (!obj.Properties.TryGetValue(key, out var desc) || !desc.IsAccessor)
-                        {
-                            desc = new JsPropertyDescriptor { Enumerable = true, Configurable = true };
-                            obj.Properties[key] = desc;
-                        }
-
-                        desc.Setter = val;
+                        DefineAccessorOnObject(obj, key, val, isGetter: false, enumerable: true);
                     }
                     else
                     {
@@ -1770,7 +1843,7 @@ public sealed class JsRuntime
         }
     }
 
-    private bool CompareRelational(JsValue left, JsValue right, Func<double, double, bool> numCmp, Func<string, string, bool> strCmp)
+    internal bool CompareRelational(JsValue left, JsValue right, Func<double, double, bool> numCmp, Func<string, string, bool> strCmp)
     {
         var lp = ToPrimitive(left);
         var rp = ToPrimitive(right);
@@ -1789,7 +1862,7 @@ public sealed class JsRuntime
         return numCmp(ln, rn);
     }
 
-    private bool IsInstanceOf(JsValue instance, JsValue ctor)
+    internal bool IsInstanceOf(JsValue instance, JsValue ctor)
     {
         if (instance.AsObject is null || ctor.AsObject is null)
         {
@@ -2069,6 +2142,7 @@ public sealed class JsRuntime
 
         var proto = ctorFn.GetProperty("prototype", this).AsObject!;
         proto.Prototype = superProto;
+        proto.IsPrototypeObject = true;
         if (instanceFields.Count > 0)
         {
             ctorFn.NativeHost = instanceFields;
@@ -2093,23 +2167,11 @@ public sealed class JsRuntime
                 var fnVal = JsValue.FromFunction(methodFn);
                 if (m.Kind == JsPropKind.Get)
                 {
-                    if (!target.Properties.TryGetValue(key, out var desc) || !desc.IsAccessor)
-                    {
-                        desc = new JsPropertyDescriptor { Enumerable = false, Configurable = true };
-                        target.Properties[key] = desc;
-                    }
-
-                    desc.Getter = fnVal;
+                    DefineAccessorOnObject(target, key, fnVal, isGetter: true, enumerable: false);
                 }
                 else if (m.Kind == JsPropKind.Set)
                 {
-                    if (!target.Properties.TryGetValue(key, out var desc) || !desc.IsAccessor)
-                    {
-                        desc = new JsPropertyDescriptor { Enumerable = false, Configurable = true };
-                        target.Properties[key] = desc;
-                    }
-
-                    desc.Setter = fnVal;
+                    DefineAccessorOnObject(target, key, fnVal, isGetter: false, enumerable: false);
                 }
                 else
                 {
@@ -2159,6 +2221,11 @@ public sealed class JsRuntime
 
             if (callee.Kind == JsValueKind.Function && callee.FunctionValue is { } fn)
             {
+                if (fn.CompiledChunk is JsBytecodeChunk compiled)
+                {
+                    return _vm.InvokeFunction(fn, compiled, thisArg, args, isConstruct: false);
+                }
+
                 return InvokeUserFunction(fn, thisArg, args);
             }
 
@@ -2295,6 +2362,12 @@ public sealed class JsRuntime
                     var fVal = f.FieldInit is not null ? EvalExpr(f.FieldInit, fn.Closure) : JsValue.Undefined;
                     instance.DefineValue(key, fVal);
                 }
+            }
+
+            if (fn.CompiledChunk is JsBytecodeChunk compiled)
+            {
+                var vmRet = _vm.InvokeFunction(fn, compiled, instVal, args, isConstruct: true);
+                return vmRet.AsObject is not null ? vmRet : instVal;
             }
 
             var ret = InvokeUserFunction(fn, instVal, args);
@@ -3048,9 +3121,9 @@ public sealed class JsRuntime
             throw rt.CreateJsException("TypeError", "Object.defineProperty called on non-object");
         });
 
-        objCtor.DefineMethod("getOwnPropertyDescriptor", (_, _, args) =>
+        objCtor.DefineMethod("getOwnPropertyDescriptor", (rt, _, args) =>
         {
-            if (args.Length >= 2 && args[0].AsObject is { } target && target.Properties.TryGetValue(ToJsString(args[1]), out var desc))
+            if (args.Length >= 2 && args[0].AsObject is { } target && target.TryGetOwnDescriptor(rt.ToPropertyKey(args[1]), out var desc) && desc is not null)
             {
                 var res = new JsObject(ObjectPrototype);
                 if (desc.IsAccessor)
