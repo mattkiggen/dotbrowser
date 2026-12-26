@@ -73,10 +73,10 @@ public sealed class McpServer : IDisposable
         }
     }
 
-    public async Task RunHttpAsync(string host = "127.0.0.1", int port = 3000, CancellationToken ct = default)
+    public async Task RunHttpAsync(string host = "127.0.0.1", int port = 3000, CancellationToken ct = default, ServerSecurityOptions? security = null)
     {
         var bindHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
-        await using var httpServer = new RawHttpServer(bindHost, port, HandleHttpRequestAsync);
+        await using var httpServer = new RawHttpServer(bindHost, port, HandleHttpRequestAsync, security);
         httpServer.Start();
         HttpPort = httpServer.Port;
         HttpStarted?.Invoke(HttpPort);
@@ -108,7 +108,7 @@ public sealed class McpServer : IDisposable
                 ["status"] = "ok",
                 ["name"] = "dotbrowser",
                 ["version"] = "1.0.0",
-                ["tools"] = 25
+                ["tools"] = 26
             };
             await ctx.SendJsonAsync(200, health.ToJsonString(), ct).ConfigureAwait(false);
             return;
@@ -660,6 +660,51 @@ public sealed class McpServer : IDisposable
                 return ToolText($"Viewport set to {width}x{height}.");
             }
 
+            case "browser_tls":
+            {
+                var url = _activePage.Url;
+                var isHttps = Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+                var tlsInfo = _activePage.TlsInfo;
+                if (isHttps && (tlsInfo is null || tlsInfo.Protocol == "Unknown") && uri is not null)
+                {
+                    try
+                    {
+                        tlsInfo = await _context.Network.InspectTlsAsync(uri, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Keep existing cached info if probe fails.
+                    }
+                }
+
+                var sans = new JsonArray();
+                if (tlsInfo is not null)
+                {
+                    foreach (var s in tlsInfo.SubjectAlternativeNames)
+                    {
+                        sans.Add((JsonNode?)JsonValue.Create(s));
+                    }
+                }
+
+                var obj = new JsonObject
+                {
+                    ["url"] = url,
+                    ["isHttps"] = isHttps,
+                    ["protocol"] = tlsInfo?.Protocol ?? (isHttps ? "Unknown" : "None"),
+                    ["cipherSuite"] = tlsInfo?.CipherSuite ?? (isHttps ? "Unknown" : "None"),
+                    ["subject"] = tlsInfo?.Subject ?? "",
+                    ["issuer"] = tlsInfo?.Issuer ?? "",
+                    ["sha256"] = tlsInfo?.Sha256Thumbprint ?? "",
+                    ["validFrom"] = tlsInfo is not null && tlsInfo.NotBefore != DateTimeOffset.MinValue ? tlsInfo.NotBefore.ToString("O") : "",
+                    ["validTo"] = tlsInfo is not null && tlsInfo.NotAfter != DateTimeOffset.MinValue ? tlsInfo.NotAfter.ToString("O") : "",
+                    ["sans"] = sans,
+                    ["isValid"] = tlsInfo?.IsValid ?? !isHttps,
+                    ["validationError"] = tlsInfo?.ValidationError,
+                    ["upgradeInsecureRequests"] = _activePage.UpgradeInsecureRequests
+                };
+                return ToolText(FormatIndented(obj));
+            }
+
             default:
                 return ToolError($"Unknown tool: {name}");
         }
@@ -727,7 +772,9 @@ public sealed class McpServer : IDisposable
         (JsonNode?)ToolDef("browser_network", "Retrieve recent network request logs for the active page.",
             Props(("limit", "integer", "Maximum number of recent log entries (default 50).")), []),
         (JsonNode?)ToolDef("browser_set_viewport", "Resize the active page viewport.",
-            Props(("width", "integer", "Viewport width in pixels."), ("height", "integer", "Viewport height in pixels.")), ["width", "height"])
+            Props(("width", "integer", "Viewport width in pixels."), ("height", "integer", "Viewport height in pixels.")), ["width", "height"]),
+        (JsonNode?)ToolDef("browser_tls", "Inspect TLS protocol, cipher suite, and certificate details for the active page.",
+            new JsonObject(), [])
     );
 
     private static JsonObject ToolDef(string name, string description, JsonObject properties, string[] required)

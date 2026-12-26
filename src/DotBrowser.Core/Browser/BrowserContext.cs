@@ -22,6 +22,7 @@ public sealed class BrowserOptions
     public int MaxDomNodes { get; set; } = 100_000;
     public string? ProxyUrl { get; set; }
     public HashSet<string> BlockedResourceTypes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public TlsOptions Tls { get; set; } = new();
 }
 
 public sealed class BrowserContext : IDisposable
@@ -36,6 +37,7 @@ public sealed class BrowserContext : IDisposable
     public string Id { get; }
     public BrowserOptions Options { get; }
     public CookieStore Cookies { get; }
+    public HstsStore Hsts { get; }
     public BrowserNetworkClient Network { get; }
 
     public IReadOnlyList<BrowserPage> Pages
@@ -54,6 +56,7 @@ public sealed class BrowserContext : IDisposable
         Id = $"ctx-{Guid.NewGuid():N}";
         Options = options ?? new BrowserOptions();
         Cookies = new CookieStore();
+        Hsts = new HstsStore();
         Network = new BrowserNetworkClient(
             cookieStore: Cookies,
             timeout: Options.Timeout,
@@ -62,7 +65,9 @@ public sealed class BrowserContext : IDisposable
             allowFileUrls: Options.AllowFileUrls,
             blockPrivateIps: Options.BlockPrivateIps,
             maxResponseBytes: Options.MaxResponseBytes,
-            blockedResourceTypes: Options.BlockedResourceTypes);
+            blockedResourceTypes: Options.BlockedResourceTypes,
+            tlsOptions: Options.Tls,
+            hstsStore: Hsts);
         if (Options.ExtraHeaders.Count > 0)
         {
             Network.SetExtraHeaders(Options.ExtraHeaders);

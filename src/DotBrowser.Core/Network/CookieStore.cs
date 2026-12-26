@@ -10,11 +10,13 @@ public sealed record BrowserCookie(
     string Path = "/",
     bool Secure = false,
     bool HttpOnly = false,
-    DateTimeOffset? Expires = null);
+    DateTimeOffset? Expires = null,
+    string SameSite = "");
 
 public sealed class CookieStore
 {
     private readonly Lock _lock = new();
+    private readonly Dictionary<string, string> _sameSiteMap = new(StringComparer.OrdinalIgnoreCase);
 
     public CookieContainer Container { get; } = new();
 
@@ -58,8 +60,19 @@ public sealed class CookieStore
             }
         }
 
+        if (cookie.Secure && defaultUri is not null &&
+            defaultUri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         lock (_lock)
         {
+            if (!string.IsNullOrWhiteSpace(cookie.SameSite))
+            {
+                _sameSiteMap[MakeKey(cookie.Name.Trim(), domain, path)] = cookie.SameSite.Trim();
+            }
+
             try
             {
                 if (defaultUri is not null &&
@@ -99,7 +112,7 @@ public sealed class CookieStore
         SetCookie(new BrowserCookie(name, value, uri.Host, path, secure, httpOnly, expires), uri);
     }
 
-    public void SetFromHeader(Uri uri, string setCookieHeader)
+    public void SetFromHeader(Uri uri, string setCookieHeader, bool fromScript = false)
     {
         ArgumentNullException.ThrowIfNull(uri);
         if (string.IsNullOrWhiteSpace(setCookieHeader))
@@ -107,16 +120,35 @@ public sealed class CookieStore
             return;
         }
 
-        lock (_lock)
+        var parsedSameSite = ExtractSameSite(setCookieHeader);
+        var hasSecure = HasSecureAttribute(setCookieHeader);
+        if (fromScript && hasSecure && !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
-            try
+            return;
+        }
+
+        if (!fromScript)
+        {
+            lock (_lock)
             {
-                Container.SetCookies(uri, setCookieHeader);
-                return;
-            }
-            catch (CookieException)
-            {
-                // Fall back to manual parsing for slightly non-standard Set-Cookie headers.
+                try
+                {
+                    Container.SetCookies(uri, setCookieHeader);
+                    if (!string.IsNullOrEmpty(parsedSameSite))
+                    {
+                        var eq = setCookieHeader.IndexOf('=');
+                        if (eq > 0)
+                        {
+                            var cname = setCookieHeader[..eq].Trim();
+                            _sameSiteMap[MakeKey(cname, uri.Host, "/")] = parsedSameSite;
+                        }
+                    }
+                    return;
+                }
+                catch (CookieException)
+                {
+                    // Fall back to manual parsing for slightly non-standard Set-Cookie headers.
+                }
             }
         }
 
@@ -138,6 +170,7 @@ public sealed class CookieStore
         var path = "/";
         var secure = false;
         var httpOnly = false;
+        var sameSite = string.Empty;
         DateTimeOffset? expires = null;
 
         for (var i = 1; i < parts.Length; i++)
@@ -168,6 +201,10 @@ public sealed class CookieStore
             {
                 httpOnly = true;
             }
+            else if (attrName.Equals("samesite", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(attrValue))
+            {
+                sameSite = attrValue;
+            }
             else if (attrName.Equals("max-age", StringComparison.OrdinalIgnoreCase) &&
                      long.TryParse(attrValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxAge))
             {
@@ -180,7 +217,12 @@ public sealed class CookieStore
             }
         }
 
-        SetCookie(new BrowserCookie(name, value, domain, path, secure, httpOnly, expires), uri);
+        if (fromScript && (httpOnly || (secure && !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))))
+        {
+            return;
+        }
+
+        SetCookie(new BrowserCookie(name, value, domain, path, secure, httpOnly, expires, sameSite), uri);
     }
 
     public IReadOnlyList<BrowserCookie> GetCookies(Uri uri)
@@ -247,6 +289,40 @@ public sealed class CookieStore
         }
     }
 
+    public string GetScriptCookieHeader(Uri uri)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+        {
+            return string.Empty;
+        }
+
+        var isHttps = uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        lock (_lock)
+        {
+            var collection = Container.GetCookies(uri);
+            if (collection.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            var pairs = new List<string>(collection.Count);
+            foreach (Cookie c in collection)
+            {
+                if (c.Expired || c.HttpOnly)
+                {
+                    continue;
+                }
+                if (c.Secure && !isHttps)
+                {
+                    continue;
+                }
+                pairs.Add($"{c.Name}={c.Value}");
+            }
+            return string.Join("; ", pairs);
+        }
+    }
+
     public void DeleteCookies(string name, string? domain = null, string? path = null)
     {
         if (string.IsNullOrEmpty(name))
@@ -298,11 +374,13 @@ public sealed class CookieStore
         }
     }
 
-    private static BrowserCookie ToBrowserCookie(Cookie c)
+    private BrowserCookie ToBrowserCookie(Cookie c)
     {
         DateTimeOffset? expires = c.Expires == DateTime.MinValue
             ? null
             : new DateTimeOffset(DateTime.SpecifyKind(c.Expires, DateTimeKind.Utc));
+
+        _sameSiteMap.TryGetValue(MakeKey(c.Name, c.Domain, c.Path), out var sameSite);
 
         return new BrowserCookie(
             c.Name,
@@ -311,6 +389,37 @@ public sealed class CookieStore
             c.Path,
             c.Secure,
             c.HttpOnly,
-            expires);
+            expires,
+            sameSite ?? string.Empty);
+    }
+
+    private static string MakeKey(string name, string domain, string path) =>
+        $"{name}|{domain.TrimStart('.')}|{path}";
+
+    private static bool HasSecureAttribute(string header)
+    {
+        var parts = header.Split(';', StringSplitOptions.TrimEntries);
+        for (var i = 1; i < parts.Length; i++)
+        {
+            if (parts[i].Equals("secure", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ExtractSameSite(string header)
+    {
+        var parts = header.Split(';', StringSplitOptions.TrimEntries);
+        for (var i = 1; i < parts.Length; i++)
+        {
+            var eq = parts[i].IndexOf('=');
+            if (eq > 0 && parts[i][..eq].Trim().Equals("samesite", StringComparison.OrdinalIgnoreCase))
+            {
+                return parts[i][(eq + 1)..].Trim();
+            }
+        }
+        return string.Empty;
     }
 }

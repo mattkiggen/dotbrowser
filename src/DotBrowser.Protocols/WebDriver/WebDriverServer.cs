@@ -18,16 +18,17 @@ public sealed class WebDriverServer : IAsyncDisposable
     private readonly ConcurrentDictionary<string, WebDriverSession> _sessions = new(StringComparer.Ordinal);
     private readonly RawHttpServer _httpServer;
 
-    public WebDriverServer(string host = "127.0.0.1", int port = 4444, BrowserOptions? defaultOptions = null)
+    public WebDriverServer(string host = "127.0.0.1", int port = 4444, BrowserOptions? defaultOptions = null, ServerSecurityOptions? security = null)
     {
         Host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
         _defaultOptions = defaultOptions;
-        _httpServer = new RawHttpServer(Host, port, HandleRequestAsync);
+        _httpServer = new RawHttpServer(Host, port, HandleRequestAsync, security);
     }
 
     public string Host { get; }
     public int Port => _httpServer.Port;
     public bool IsRunning => _httpServer.IsRunning;
+    public bool IsTls => _httpServer.IsTls;
 
     public Task StartAsync(CancellationToken ct = default)
     {

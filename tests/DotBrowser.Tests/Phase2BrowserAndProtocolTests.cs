@@ -310,7 +310,7 @@ public class Phase2BrowserAndProtocolTests
             {
                 var tools = byId[1].RootElement.GetProperty("result").GetProperty("tools")
                     .EnumerateArray().Select(t => t.GetProperty("name").GetString()!).ToHashSet();
-                Assert.Equal(25, tools.Count);
+                Assert.Equal(26, tools.Count);
                 Assert.Contains("browser_wait", tools);
                 Assert.Contains("browser_press_key", tools);
                 Assert.Contains("browser_hover", tools);

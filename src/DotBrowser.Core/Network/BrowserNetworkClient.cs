@@ -1,7 +1,11 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace DotBrowser.Core.Network;
@@ -14,7 +18,8 @@ public sealed record NetworkResponse(
     string Charset,
     byte[] Body,
     IReadOnlyDictionary<string, string> Headers,
-    TimeSpan Duration)
+    TimeSpan Duration,
+    TlsConnectionInfo? TlsInfo = null)
 {
     public bool IsSuccessStatusCode => StatusCode is >= 200 and <= 299;
 
@@ -98,12 +103,16 @@ public sealed class BrowserNetworkClient : IDisposable
     private readonly Lock _lock = new();
     private readonly Dictionary<string, string> _extraHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NetworkLogEntry> _logs = [];
+    private readonly ConcurrentDictionary<string, TlsConnectionInfo> _tlsInfoByAuthority = new(StringComparer.OrdinalIgnoreCase);
+    private readonly X509Certificate2Collection? _customCaRoots;
     private string _userAgent;
     private int _maxRedirects;
     private long _nextRequestId;
     private bool _disposed;
 
     public CookieStore Cookies { get; }
+    public TlsOptions Tls { get; }
+    public HstsStore Hsts { get; }
     public bool AllowFileUrls { get; set; } = true;
     public bool BlockPrivateIps { get; set; }
     public long MaxResponseBytes { get; set; } = 20 * 1024 * 1024;
@@ -166,9 +175,13 @@ public sealed class BrowserNetworkClient : IDisposable
         bool allowFileUrls = true,
         bool blockPrivateIps = false,
         long maxResponseBytes = 20 * 1024 * 1024,
-        IEnumerable<string>? blockedResourceTypes = null)
+        IEnumerable<string>? blockedResourceTypes = null,
+        TlsOptions? tlsOptions = null,
+        HstsStore? hstsStore = null)
     {
         Cookies = cookieStore ?? new CookieStore();
+        Tls = tlsOptions?.Clone() ?? new TlsOptions();
+        Hsts = hstsStore ?? new HstsStore();
         _userAgent = string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent;
         _maxRedirects = Math.Max(0, maxRedirects);
         ProxyUrl = string.IsNullOrWhiteSpace(proxyUrl) ? null : proxyUrl.Trim();
@@ -187,15 +200,75 @@ public sealed class BrowserNetworkClient : IDisposable
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(Tls.CustomCaBundlePath))
+        {
+            _customCaRoots = TlsCertificateHelper.LoadCaCertificates(Tls.CustomCaBundlePath);
+        }
+
+        var sslOptions = new SslClientAuthenticationOptions
+        {
+            EnabledSslProtocols = Tls.EnabledProtocols,
+            CertificateRevocationCheckMode = Tls.CheckCertificateRevocation
+                ? X509RevocationMode.Online
+                : X509RevocationMode.NoCheck,
+            RemoteCertificateValidationCallback = (sender, cert, chain, errors) =>
+            {
+                var x509 = cert is X509Certificate2 c2 ? c2 : (cert is not null ? X509CertificateLoader.LoadCertificate(cert.GetRawCertData()) : null);
+                var ownsX509 = x509 is not null && !ReferenceEquals(x509, cert);
+                try
+                {
+                    var valid = TlsCertificateHelper.ValidateCertificate(
+                        x509,
+                        chain,
+                        errors,
+                        Tls,
+                        _customCaRoots,
+                        out var errorReason);
+
+                    var hostKey = sender is SslStream sslStream
+                        ? sslStream.TargetHostName
+                        : sender as string;
+                    var info = TlsCertificateHelper.ExtractConnectionInfo(
+                        sender as SslStream,
+                        x509,
+                        errors,
+                        valid && errorReason is null,
+                        errorReason);
+                    if (!string.IsNullOrEmpty(hostKey))
+                    {
+                        _tlsInfoByAuthority[hostKey] = info;
+                    }
+                    return valid;
+                }
+                finally
+                {
+                    if (ownsX509)
+                    {
+                        x509!.Dispose();
+                    }
+                }
+            }
+        };
+
+        if (!string.IsNullOrWhiteSpace(Tls.ClientCertPath))
+        {
+            var clientCert = TlsCertificateHelper.LoadServerCertificate(
+                Tls.ClientCertPath,
+                Tls.ClientKeyPath,
+                Tls.ClientCertPassword);
+            sslOptions.ClientCertificates = new X509Certificate2Collection(clientCert);
+        }
+
         _handler = new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
             CookieContainer = Cookies.Container,
             UseCookies = true,
-            // Manual redirect loop enforces BlockPrivateIps and interceptor on every hop.
+            // Manual redirect loop enforces BlockPrivateIps, HSTS, and interceptor on every hop.
             AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             ConnectTimeout = TimeSpan.FromSeconds(15),
+            SslOptions = sslOptions,
         };
 
         if (!string.IsNullOrWhiteSpace(ProxyUrl))
@@ -208,6 +281,115 @@ public sealed class BrowserNetworkClient : IDisposable
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(30),
         };
+    }
+
+    public void SetIgnoreCertificateErrors(bool ignore)
+    {
+        Tls.IgnoreCertificateErrors = ignore;
+    }
+
+    public TlsConnectionInfo? GetLastTlsInfo(Uri uri)
+    {
+        if (uri is null || string.IsNullOrEmpty(uri.Host))
+        {
+            return null;
+        }
+        if (_tlsInfoByAuthority.TryGetValue(uri.Authority, out var byAuth))
+        {
+            return byAuth;
+        }
+        if (_tlsInfoByAuthority.TryGetValue(uri.Host, out var byHost))
+        {
+            return byHost;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Performs a direct TLS handshake probe to capture exact negotiated protocol, cipher suite,
+    /// and certificate details (honoring <see cref="Tls"/> options).
+    /// </summary>
+    public async Task<TlsConnectionInfo> InspectTlsAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+        if (BlockPrivateIps)
+        {
+            await ValidatePublicHostAsync(uri, cancellationToken).ConfigureAwait(false);
+        }
+
+        var targetHost = uri.Host;
+        var port = uri.IsDefaultPort ? 443 : uri.Port;
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(targetHost, port, cancellationToken).ConfigureAwait(false);
+
+        TlsConnectionInfo? captured = null;
+        await using var ssl = new SslStream(
+            tcp.GetStream(),
+            leaveInnerStreamOpen: false,
+            (sender, cert, chain, errors) =>
+            {
+                var x509 = cert is X509Certificate2 c2 ? c2 : (cert is not null ? X509CertificateLoader.LoadCertificate(cert.GetRawCertData()) : null);
+                var ownsX509 = x509 is not null && !ReferenceEquals(x509, cert);
+                try
+                {
+                    var valid = TlsCertificateHelper.ValidateCertificate(x509, chain, errors, Tls, _customCaRoots, out var err);
+                    captured = TlsCertificateHelper.ExtractConnectionInfo(
+                        sender as SslStream,
+                        x509,
+                        errors,
+                        valid && err is null,
+                        err);
+                    return valid;
+                }
+                finally
+                {
+                    if (ownsX509) x509!.Dispose();
+                }
+            });
+
+        var authOptions = new SslClientAuthenticationOptions
+        {
+            TargetHost = targetHost,
+            EnabledSslProtocols = Tls.EnabledProtocols,
+            CertificateRevocationCheckMode = Tls.CheckCertificateRevocation
+                ? X509RevocationMode.Online
+                : X509RevocationMode.NoCheck,
+        };
+        if (!string.IsNullOrWhiteSpace(Tls.ClientCertPath))
+        {
+            var clientCert = TlsCertificateHelper.LoadServerCertificate(Tls.ClientCertPath, Tls.ClientKeyPath, Tls.ClientCertPassword);
+            authOptions.ClientCertificates = new X509Certificate2Collection(clientCert);
+        }
+
+        await ssl.AuthenticateAsClientAsync(authOptions, cancellationToken).ConfigureAwait(false);
+
+        X509Certificate2? remoteCert = null;
+        var ownsRemote = false;
+        if (ssl.RemoteCertificate is X509Certificate2 rc2)
+        {
+            remoteCert = rc2;
+        }
+        else if (ssl.RemoteCertificate is not null)
+        {
+            remoteCert = X509CertificateLoader.LoadCertificate(ssl.RemoteCertificate.GetRawCertData());
+            ownsRemote = true;
+        }
+        try
+        {
+            var info = TlsCertificateHelper.ExtractConnectionInfo(
+                ssl,
+                remoteCert,
+                captured is { IsValid: true } ? SslPolicyErrors.None : SslPolicyErrors.RemoteCertificateChainErrors,
+                captured?.IsValid ?? true,
+                captured?.ValidationError);
+            _tlsInfoByAuthority[uri.Authority] = info;
+            _tlsInfoByAuthority[uri.Host] = info;
+            return info;
+        }
+        finally
+        {
+            if (ownsRemote) remoteCert!.Dispose();
+        }
     }
 
     public void SetUserAgent(string userAgent)
@@ -271,9 +453,11 @@ public sealed class BrowserNetworkClient : IDisposable
         IReadOnlyDictionary<string, string>? headers = null,
         byte[]? body = null,
         string? contentType = null,
-        string resourceType = "other")
+        string resourceType = "other",
+        string? initiatorUrl = null,
+        bool upgradeInsecure = false)
     {
-        return FetchAsync(url, method, headers, body, contentType, CancellationToken.None, resourceType)
+        return FetchAsync(url, method, headers, body, contentType, CancellationToken.None, resourceType, initiatorUrl, upgradeInsecure)
             .GetAwaiter()
             .GetResult();
     }
@@ -285,7 +469,9 @@ public sealed class BrowserNetworkClient : IDisposable
         byte[]? body = null,
         string? contentType = null,
         CancellationToken cancellationToken = default,
-        string resourceType = "other")
+        string resourceType = "other",
+        string? initiatorUrl = null,
+        bool upgradeInsecure = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var normalizedUrl = string.IsNullOrWhiteSpace(url) ? "about:blank" : url.Trim();
@@ -427,6 +613,11 @@ public sealed class BrowserNetworkClient : IDisposable
             throw new NotSupportedException(err);
         }
 
+        var initiatorUri = !string.IsNullOrWhiteSpace(initiatorUrl) && Uri.TryCreate(initiatorUrl, UriKind.Absolute, out var parsedInit)
+            ? parsedInit
+            : null;
+        var initiatorIsHttps = initiatorUri is not null && initiatorUri.Scheme == Uri.UriSchemeHttps;
+
         var currentMethod = normalizedMethod;
         var currentBody = body;
         var currentContentType = contentType;
@@ -434,6 +625,39 @@ public sealed class BrowserNetworkClient : IDisposable
 
         while (true)
         {
+            // Upgrade HTTP -> HTTPS for HSTS, HttpsOnly, or CSP upgrade-insecure-requests.
+            if (currentUri.Scheme == Uri.UriSchemeHttp)
+            {
+                if (Tls.HttpsOnly || upgradeInsecure)
+                {
+                    currentUri = HstsStore.UpgradeSchemeToHttps(currentUri);
+                }
+                else if (Tls.EnforceHsts && Hsts.ShouldUpgrade(currentUri))
+                {
+                    currentUri = Hsts.UpgradeIfRequired(currentUri);
+                }
+            }
+
+            // Block active mixed content (HTTP subresource loaded by HTTPS initiator).
+            if (Tls.BlockMixedContent &&
+                initiatorIsHttps &&
+                currentUri.Scheme == Uri.UriSchemeHttp &&
+                IsActiveMixedContentType(resourceType))
+            {
+                sw.Stop();
+                var err = $"Blocked mixed content: {resourceType} '{currentUri.AbsoluteUri}'";
+                RecordLog(currentUri.AbsoluteUri, currentMethod, 0, string.Empty, 0, sw.Elapsed, err);
+                return new NetworkResponse(
+                    currentUri.AbsoluteUri,
+                    0,
+                    "Blocked mixed content",
+                    string.Empty,
+                    string.Empty,
+                    [],
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    sw.Elapsed);
+            }
+
             if (BlockPrivateIps)
             {
                 try
@@ -464,6 +688,18 @@ public sealed class BrowserNetworkClient : IDisposable
             }
 
             request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+
+            // Never leak an HTTPS Referer URL to an insecure HTTP destination.
+            if (initiatorUri is not null &&
+                (initiatorUri.Scheme == Uri.UriSchemeHttp ||
+                 (initiatorUri.Scheme == Uri.UriSchemeHttps && currentUri.Scheme == Uri.UriSchemeHttps)))
+            {
+                var safeReferer = initiatorUri.GetLeftPart(UriPartial.Path);
+                if (!string.IsNullOrEmpty(safeReferer))
+                {
+                    request.Headers.TryAddWithoutValidation("Referer", safeReferer);
+                }
+            }
 
             foreach (var (key, value) in extraCopy)
             {
@@ -575,6 +811,18 @@ public sealed class BrowserNetworkClient : IDisposable
                 }
 
                 var statusText = httpResponse.ReasonPhrase ?? httpResponse.StatusCode.ToString();
+                TlsConnectionInfo? tlsInfo = null;
+                if (Uri.TryCreate(finalUrl, UriKind.Absolute, out var finalUri) &&
+                    finalUri.Scheme == Uri.UriSchemeHttps)
+                {
+                    tlsInfo = GetLastTlsInfo(finalUri);
+                    if (Tls.EnforceHsts &&
+                        responseHeaders.TryGetValue("Strict-Transport-Security", out var hstsHeader))
+                    {
+                        var validHttps = tlsInfo is null || tlsInfo.IsValid;
+                        Hsts.RecordHeader(finalUri, hstsHeader, validHttps);
+                    }
+                }
 
                 var networkResponse = new NetworkResponse(
                     finalUrl,
@@ -584,7 +832,8 @@ public sealed class BrowserNetworkClient : IDisposable
                     charset,
                     responseBytes,
                     responseHeaders,
-                    sw.Elapsed);
+                    sw.Elapsed,
+                    tlsInfo);
 
                 RecordLog(finalUrl, currentMethod, statusCode, mediaType, responseBytes.Length, sw.Elapsed);
                 return networkResponse;
@@ -1076,6 +1325,14 @@ public sealed class BrowserNetworkClient : IDisposable
         value = 0;
         return false;
     }
+
+    private static bool IsActiveMixedContentType(string resourceType) =>
+        resourceType.Equals("script", StringComparison.OrdinalIgnoreCase) ||
+        resourceType.Equals("stylesheet", StringComparison.OrdinalIgnoreCase) ||
+        resourceType.Equals("xhr", StringComparison.OrdinalIgnoreCase) ||
+        resourceType.Equals("fetch", StringComparison.OrdinalIgnoreCase) ||
+        resourceType.Equals("iframe", StringComparison.OrdinalIgnoreCase) ||
+        resourceType.Equals("font", StringComparison.OrdinalIgnoreCase);
 
     private static void ApplyRequestHeader(HttpRequestMessage request, string name, string value)
     {

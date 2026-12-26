@@ -3,7 +3,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using DotBrowser.Core.Browser;
 using DotBrowser.Core.JavaScript;
+using DotBrowser.Core.Network;
 using DotBrowser.Protocols.Cdp;
+using DotBrowser.Protocols.Http;
 using DotBrowser.Protocols.Mcp;
 using DotBrowser.Protocols.WebDriver;
 
@@ -46,6 +48,7 @@ internal static class CliCommands
                 "pdf" => await RunPdfAsync(rest).ConfigureAwait(false),
                 "serve" => await RunServeAsync(rest).ConfigureAwait(false),
                 "mcp" => await RunMcpAsync(rest).ConfigureAwait(false),
+                "tls" => await RunTlsAsync(rest).ConfigureAwait(false),
                 _ => UnknownCommand(command)
             };
         }
@@ -86,6 +89,7 @@ internal static class CliCommands
         public HashSet<string> BlockedResourceTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> Positionals { get; } = [];
+        public TlsOptions Tls { get; } = new();
     }
 
     private static async Task<int> RunFetchAsync(string[] args, FetchMode defaultMode)
@@ -355,6 +359,69 @@ internal static class CliCommands
         }
     }
 
+    private static async Task<int> RunTlsAsync(string[] args)
+    {
+        var opts = new CommonOptions();
+        var json = false;
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (TryConsumeCommonFlag(args, ref i, opts)) continue;
+            var arg = args[i];
+            if (arg == "--json") json = true;
+            else if (arg.StartsWith('-')) throw new CliUsageException($"Unknown option for tls: {arg}");
+            else opts.Positionals.Add(arg);
+        }
+
+        var rawUrl = RequireUrl(opts);
+        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
+            throw new CliUsageException($"Invalid URL: {rawUrl}");
+        if (uri.Scheme != Uri.UriSchemeHttps)
+            throw new CliUsageException($"tls command requires an https:// URL (got: {uri.Scheme}://)");
+
+        using var ctx = CreateContext(opts, defaultAllowFileUrls: false);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(opts.TimeoutMs));
+        var info = await ctx.Network.InspectTlsAsync(uri, cts.Token).ConfigureAwait(false);
+
+        if (json)
+        {
+            var sans = new JsonArray();
+            foreach (var s in info.SubjectAlternativeNames) sans.Add((JsonNode?)JsonValue.Create(s));
+            var obj = new JsonObject
+            {
+                ["url"] = uri.AbsoluteUri,
+                ["protocol"] = info.Protocol,
+                ["cipherSuite"] = info.CipherSuite,
+                ["subject"] = info.Subject,
+                ["issuer"] = info.Issuer,
+                ["notBefore"] = info.NotBefore.ToString("O"),
+                ["notAfter"] = info.NotAfter.ToString("O"),
+                ["sha256Thumbprint"] = info.Sha256Thumbprint,
+                ["subjectAlternativeNames"] = sans,
+                ["isValid"] = info.IsValid,
+                ["validationError"] = info.ValidationError
+            };
+            await WriteOutputAsync(FormatIndented(obj), opts.OutputPath).ConfigureAwait(false);
+        }
+        else
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"URL:          {uri.AbsoluteUri}");
+            sb.AppendLine($"Protocol:     {info.Protocol}");
+            sb.AppendLine($"Cipher Suite: {info.CipherSuite}");
+            sb.AppendLine($"Valid:        {info.IsValid}{(info.ValidationError is not null ? $" ({info.ValidationError})" : "")}");
+            sb.AppendLine($"Subject:      {info.Subject}");
+            sb.AppendLine($"Issuer:       {info.Issuer}");
+            sb.AppendLine($"Valid From:   {info.NotBefore:O}");
+            sb.AppendLine($"Valid To:     {info.NotAfter:O}");
+            sb.AppendLine($"SHA-256:      {info.Sha256Thumbprint}");
+            if (info.SubjectAlternativeNames.Count > 0)
+                sb.AppendLine($"SANs:         {string.Join(", ", info.SubjectAlternativeNames)}");
+            await WriteOutputAsync(sb.ToString(), opts.OutputPath).ConfigureAwait(false);
+        }
+        return 0;
+    }
+
     private static async Task<int> RunServeAsync(string[] args)
     {
         var opts = new CommonOptions();
@@ -363,6 +430,11 @@ internal static class CliCommands
         var cdpPort = 9222;
         var wdPort = 4444;
         var host = "127.0.0.1";
+        var tlsSelfSigned = false;
+        string? tlsCertPath = null;
+        string? tlsKeyPath = null;
+        string? tlsPassword = null;
+        string? authToken = null;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -385,6 +457,21 @@ internal static class CliCommands
                 case "--host":
                     host = RequireNext(args, ref i, "--host");
                     break;
+                case "--tls-self-signed":
+                    tlsSelfSigned = true;
+                    break;
+                case "--tls-cert":
+                    tlsCertPath = RequireNext(args, ref i, "--tls-cert");
+                    break;
+                case "--tls-key":
+                    tlsKeyPath = RequireNext(args, ref i, "--tls-key");
+                    break;
+                case "--tls-password":
+                    tlsPassword = RequireNext(args, ref i, "--tls-password");
+                    break;
+                case "--auth-token":
+                    authToken = RequireNext(args, ref i, "--auth-token");
+                    break;
                 default:
                     throw new CliUsageException($"Unknown option for serve: {arg}");
             }
@@ -395,6 +482,9 @@ internal static class CliCommands
             enableCdp = true;
             enableWd = true;
         }
+
+        var serverSecurity = BuildServerSecurity(host, tlsSelfSigned, tlsCertPath, tlsKeyPath, tlsPassword, authToken);
+        var scheme = serverSecurity.TlsCertificate is not null ? "https" : "http";
 
         using var shutdownCts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -413,16 +503,16 @@ internal static class CliCommands
         {
             if (enableCdp)
             {
-                cdpServer = new CdpServer(host, cdpPort, cdpContext);
+                cdpServer = new CdpServer(host, cdpPort, cdpContext, serverSecurity);
                 await cdpServer.StartAsync(shutdownCts.Token).ConfigureAwait(false);
-                Console.WriteLine($"CDP listening on http://{host}:{cdpServer.Port} ({cdpServer.WebSocketUrl})");
+                Console.WriteLine($"CDP listening on {scheme}://{host}:{cdpServer.Port} ({cdpServer.WebSocketUrl})");
             }
 
             if (enableWd)
             {
-                wdServer = new WebDriverServer(host, wdPort, browserOptions);
+                wdServer = new WebDriverServer(host, wdPort, browserOptions, serverSecurity);
                 await wdServer.StartAsync(shutdownCts.Token).ConfigureAwait(false);
-                Console.WriteLine($"WebDriver listening on http://{host}:{wdServer.Port}");
+                Console.WriteLine($"WebDriver listening on {scheme}://{host}:{wdServer.Port}");
             }
 
             Console.Out.Flush();
@@ -441,6 +531,7 @@ internal static class CliCommands
             SaveStorageState(cdpContext, opts.StorageStatePath);
             if (wdServer is not null) await wdServer.DisposeAsync().ConfigureAwait(false);
             if (cdpServer is not null) await cdpServer.DisposeAsync().ConfigureAwait(false);
+            serverSecurity.TlsCertificate?.Dispose();
         }
 
         return 0;
@@ -452,6 +543,11 @@ internal static class CliCommands
         var useHttp = false;
         var host = "127.0.0.1";
         var port = 3000;
+        var tlsSelfSigned = false;
+        string? tlsCertPath = null;
+        string? tlsKeyPath = null;
+        string? tlsPassword = null;
+        string? authToken = null;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -468,10 +564,30 @@ internal static class CliCommands
                 case "--host":
                     host = RequireNext(args, ref i, "--host");
                     break;
+                case "--tls-self-signed":
+                    tlsSelfSigned = true;
+                    break;
+                case "--tls-cert":
+                    tlsCertPath = RequireNext(args, ref i, "--tls-cert");
+                    break;
+                case "--tls-key":
+                    tlsKeyPath = RequireNext(args, ref i, "--tls-key");
+                    break;
+                case "--tls-password":
+                    tlsPassword = RequireNext(args, ref i, "--tls-password");
+                    break;
+                case "--auth-token":
+                    authToken = RequireNext(args, ref i, "--auth-token");
+                    break;
                 default:
                     throw new CliUsageException($"Unknown option for mcp: {arg}");
             }
         }
+
+        var serverSecurity = useHttp
+            ? BuildServerSecurity(host, tlsSelfSigned, tlsCertPath, tlsKeyPath, tlsPassword, authToken)
+            : null;
+        var scheme = serverSecurity?.TlsCertificate is not null ? "https" : "http";
 
         using var shutdownCts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -488,10 +604,10 @@ internal static class CliCommands
             {
                 server.HttpStarted += boundPort =>
                 {
-                    Console.WriteLine($"MCP HTTP listening on http://{host}:{boundPort}/mcp (health: /health)");
+                    Console.WriteLine($"MCP HTTP listening on {scheme}://{host}:{boundPort}/mcp (health: /health)");
                     Console.Out.Flush();
                 };
-                await server.RunHttpAsync(host, port, shutdownCts.Token).ConfigureAwait(false);
+                await server.RunHttpAsync(host, port, shutdownCts.Token, serverSecurity).ConfigureAwait(false);
             }
             else
             {
@@ -501,6 +617,7 @@ internal static class CliCommands
         finally
         {
             SaveStorageState(ctx, opts.StorageStatePath);
+            serverSecurity?.TlsCertificate?.Dispose();
         }
 
         return 0;
@@ -576,6 +693,42 @@ internal static class CliCommands
                 return true;
             }
 
+            case "--ignore-https-errors" or "--insecure" or "-k":
+                opts.Tls.IgnoreCertificateErrors = true;
+                return true;
+
+            case "--https-only":
+                opts.Tls.HttpsOnly = true;
+                return true;
+
+            case "--check-revocation":
+                opts.Tls.CheckCertificateRevocation = true;
+                return true;
+
+            case "--allow-mixed-content":
+                opts.Tls.BlockMixedContent = false;
+                return true;
+
+            case "--ca-cert":
+                opts.Tls.CustomCaBundlePath = RequireNext(args, ref i, "--ca-cert");
+                return true;
+
+            case "--client-cert":
+                opts.Tls.ClientCertPath = RequireNext(args, ref i, "--client-cert");
+                return true;
+
+            case "--client-key":
+                opts.Tls.ClientKeyPath = RequireNext(args, ref i, "--client-key");
+                return true;
+
+            case "--client-cert-password":
+                opts.Tls.ClientCertPassword = RequireNext(args, ref i, "--client-cert-password");
+                return true;
+
+            case "--pin-cert":
+                opts.Tls.PinnedCertSha256.Add(RequireNext(args, ref i, "--pin-cert"));
+                return true;
+
             case "-o" or "--output":
                 opts.OutputPath = RequireNext(args, ref i, args[i]);
                 return true;
@@ -617,6 +770,32 @@ internal static class CliCommands
         return port;
     }
 
+    private static ServerSecurityOptions BuildServerSecurity(
+        string host,
+        bool tlsSelfSigned,
+        string? tlsCertPath,
+        string? tlsKeyPath,
+        string? tlsPassword,
+        string? authToken)
+    {
+        var security = new ServerSecurityOptions
+        {
+            AuthToken = string.IsNullOrEmpty(authToken) ? null : authToken,
+            ValidateHostHeader = true
+        };
+
+        if (!string.IsNullOrWhiteSpace(tlsCertPath))
+        {
+            security.TlsCertificate = TlsCertificateHelper.LoadServerCertificate(tlsCertPath, tlsKeyPath, tlsPassword);
+        }
+        else if (tlsSelfSigned)
+        {
+            security.TlsCertificate = TlsCertificateHelper.GenerateSelfSignedCertificate(host);
+        }
+
+        return security;
+    }
+
     private static BrowserOptions BuildBrowserOptions(CommonOptions opts, bool defaultAllowFileUrls)
     {
         var browserOptions = new BrowserOptions
@@ -628,7 +807,8 @@ internal static class CliCommands
             AllowFileUrls = opts.AllowFileUrls ?? defaultAllowFileUrls,
             BlockPrivateIps = opts.BlockPrivateIps,
             ProxyUrl = opts.ProxyUrl,
-            BlockedResourceTypes = new HashSet<string>(opts.BlockedResourceTypes, StringComparer.OrdinalIgnoreCase)
+            BlockedResourceTypes = new HashSet<string>(opts.BlockedResourceTypes, StringComparer.OrdinalIgnoreCase),
+            Tls = opts.Tls.Clone()
         };
         foreach (var kv in opts.Headers)
         {
@@ -800,20 +980,34 @@ internal static class CliCommands
               eval <url> <js>   Evaluate JavaScript expression on page
               screenshot <url>  Render page to PNG [-o out.png] [--full-page] [--viewport WxH]
               pdf <url>         Render page to PDF [-o out.pdf] [--viewport WxH]
+              tls <url>         Inspect TLS protocol, cipher suite, and certificate [--json]
               serve             Start protocol servers [--cdp] [--webdriver]
                                 [--port 9222] [--wd-port 4444] [--host 127.0.0.1]
+                                [--tls-self-signed | --tls-cert <file> [--tls-key <file>]]
+                                [--tls-password <pw>] [--auth-token <token>]
                                 (default --no-file-urls; pass --allow-file-urls to enable)
               mcp               Run MCP server over stdio or HTTP
                                 [--http] [--port 3000] [--host 127.0.0.1] [--viewport WxH] [--no-js]
+                                [--tls-self-signed | --tls-cert <file> [--tls-key <file>]]
+                                [--tls-password <pw>] [--auth-token <token>]
                                 (default --no-file-urls; pass --allow-file-urls to enable)
 
-            Security & State Options:
-              --storage-state <file>   Load cookies/localStorage on start and save on exit
-              --proxy <url>            Route HTTP(S) traffic through a proxy server
-              --block-private-ips      Block requests to loopback, RFC1918, and link-local IPs
-              --allow-file-urls        Allow file:// URL access (default off for serve/mcp)
-              --no-file-urls           Disable file:// URL access
-              --block-resources <csv>  Block resource types (e.g. image,stylesheet,script,font,media)
+            Security, TLS & State Options:
+              --storage-state <file>    Load cookies/localStorage on start and save on exit
+              --proxy <url>             Route HTTP(S) traffic through a proxy server
+              --block-private-ips       Block requests to loopback, RFC1918, and link-local IPs
+              --allow-file-urls         Allow file:// URL access (default off for serve/mcp)
+              --no-file-urls            Disable file:// URL access
+              --block-resources <csv>   Block resource types (e.g. image,stylesheet,script,font,media)
+              --ignore-https-errors,-k  Ignore TLS certificate validation errors
+              --https-only              Upgrade all http:// URLs to https://
+              --ca-cert <pem>           Trust custom root CA certificate bundle (PEM)
+              --client-cert <file>      Client certificate for mTLS (PEM or PFX)
+              --client-key <file>       Client private key for mTLS (PEM)
+              --client-cert-password    Password for PFX/encrypted client certificate
+              --pin-cert <sha256>       Pin server certificate SHA-256 thumbprint
+              --check-revocation        Enable online certificate revocation checks
+              --allow-mixed-content     Allow active http:// subresources on https:// pages
 
             Global options:
               --version, -v     Print version

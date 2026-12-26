@@ -24,7 +24,7 @@ public sealed class CdpServer : IAsyncDisposable
     private readonly RawHttpServer _httpServer;
     private long _nextFetchRequestId;
 
-    public CdpServer(string host = "127.0.0.1", int port = 9222, BrowserContext? context = null)
+    public CdpServer(string host = "127.0.0.1", int port = 9222, BrowserContext? context = null, ServerSecurityOptions? security = null)
     {
         Host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
         _context = context ?? new BrowserContext();
@@ -34,14 +34,15 @@ public sealed class CdpServer : IAsyncDisposable
         {
             _pageToContext[p.Id] = _context.Id;
         }
-        _httpServer = new RawHttpServer(Host, port, HandleHttpRequestAsync);
+        _httpServer = new RawHttpServer(Host, port, HandleHttpRequestAsync, security);
     }
 
     public string Host { get; }
     public int Port => _httpServer.Port;
     public bool IsRunning => _httpServer.IsRunning;
+    public bool IsTls => _httpServer.IsTls;
     public BrowserContext Context => _context;
-    public string WebSocketUrl => $"ws://{FormatHostForUrl(Host)}:{Port}/devtools/browser/{_browserId}";
+    public string WebSocketUrl => $"{_httpServer.WsScheme}://{FormatHostForUrl(Host)}:{Port}/devtools/browser/{_browserId}";
 
     public Task StartAsync(CancellationToken ct = default)
     {
@@ -278,7 +279,7 @@ public sealed class CdpServer : IAsyncDisposable
     private JsonObject BuildTargetInfoJsonObject(BrowserPage page)
     {
         var host = FormatHostForUrl(Host);
-        var wsUrl = $"ws://{host}:{Port}/devtools/page/{page.Id}";
+        var wsUrl = $"{_httpServer.WsScheme}://{host}:{Port}/devtools/page/{page.Id}";
         return new JsonObject
         {
             ["description"] = "",
@@ -560,6 +561,9 @@ public sealed class CdpServer : IAsyncDisposable
                     return;
 
                 case "Security":
+                    await HandleSecurityCommandAsync(conn, id, sessionId, page!, cmd, p, ct).ConfigureAwait(false);
+                    return;
+
                 case "Log":
                 case "Performance":
                 case "Audits":
@@ -592,6 +596,54 @@ public sealed class CdpServer : IAsyncDisposable
         catch (Exception ex)
         {
             await conn.SendErrorAsync(id, sessionId, -32000, ex.Message, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandleSecurityCommandAsync(
+        CdpClientConnection conn,
+        long id,
+        string? sessionId,
+        BrowserPage page,
+        string cmd,
+        JsonElement p,
+        CancellationToken ct)
+    {
+        switch (cmd)
+        {
+            case "setIgnoreCertificateErrors":
+            {
+                var ignore = p.ValueKind == JsonValueKind.Object &&
+                             p.TryGetProperty("ignore", out var igEl) &&
+                             igEl.ValueKind == JsonValueKind.True;
+                foreach (var ctx in _contexts.Values)
+                {
+                    ctx.Network.SetIgnoreCertificateErrors(ignore);
+                }
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
+            }
+
+            case "enable":
+            {
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                var isHttps = page.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+                var securityState = !isHttps
+                    ? (page.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ? "insecure" : "neutral")
+                    : (page.TlsInfo is { IsValid: false } ? "insecure" : "secure");
+                await conn.SendEventAsync(sessionId, "Security.securityStateChanged", new JsonObject
+                {
+                    ["securityState"] = securityState,
+                    ["schemeIsCryptographic"] = isHttps,
+                    ["summary"] = page.TlsInfo is { } ti
+                        ? $"{ti.Protocol} {ti.CipherSuite} ({ti.Subject})"
+                        : (isHttps ? "HTTPS connection" : "Non-HTTPS connection")
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            default:
+                await conn.SendResultAsync(id, sessionId, new JsonObject(), ct).ConfigureAwait(false);
+                return;
         }
     }
 

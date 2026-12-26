@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -56,11 +58,14 @@ public sealed class RawHttpContext
     private readonly Stream _stream;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
-    internal RawHttpContext(RawHttpRequest request, Stream stream)
+    internal RawHttpContext(RawHttpRequest request, Stream stream, ServerSecurityOptions? security = null)
     {
         Request = request;
         _stream = stream;
+        _security = security;
     }
+
+    private readonly ServerSecurityOptions? _security;
 
     public RawHttpRequest Request { get; }
     public bool ResponseStarted { get; private set; }
@@ -95,9 +100,15 @@ public sealed class RawHttpContext
             sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
             sb.Append("Connection: ").Append(Request.WantsKeepAlive ? "keep-alive" : "close").Append("\r\n");
             sb.Append("Cache-Control: no-cache\r\n");
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
-            sb.Append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n");
-            sb.Append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n");
+            sb.Append("X-Content-Type-Options: nosniff\r\n");
+            sb.Append("X-Frame-Options: DENY\r\n");
+            var corsOrigin = _security is not null ? _security.GetAllowedCorsOrigin(Request) : "*";
+            if (!string.IsNullOrEmpty(corsOrigin))
+            {
+                sb.Append("Access-Control-Allow-Origin: ").Append(corsOrigin).Append("\r\n");
+                sb.Append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n");
+                sb.Append("Access-Control-Allow-Headers: Content-Type, Authorization, X-DotBrowser-Token\r\n");
+            }
 
             if (extraHeaders is not null)
             {
@@ -195,6 +206,7 @@ public sealed class RawHttpServer : IAsyncDisposable
     private const int MaxBodyBytes = 64 * 1024 * 1024;
 
     private readonly Func<RawHttpContext, CancellationToken, Task> _handler;
+    private readonly ServerSecurityOptions _security;
     private readonly List<Task> _clientTasks = [];
     private readonly object _tasksLock = new();
 
@@ -202,12 +214,17 @@ public sealed class RawHttpServer : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
 
-    public RawHttpServer(string host, int port, Func<RawHttpContext, CancellationToken, Task> handler)
+    public RawHttpServer(
+        string host,
+        int port,
+        Func<RawHttpContext, CancellationToken, Task> handler,
+        ServerSecurityOptions? security = null)
     {
         Host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
         _configuredPort = port;
         Port = port;
         _handler = handler ?? throw new ArgumentNullException(nameof(handler));
+        _security = security ?? new ServerSecurityOptions();
     }
 
     private readonly int _configuredPort;
@@ -215,6 +232,9 @@ public sealed class RawHttpServer : IAsyncDisposable
     public string Host { get; }
     public int Port { get; private set; }
     public bool IsRunning { get; private set; }
+    public bool IsTls => _security.TlsCertificate is not null;
+    public string HttpScheme => IsTls ? "https" : "http";
+    public string WsScheme => IsTls ? "wss" : "ws";
 
     public void Start()
     {
@@ -318,8 +338,36 @@ public sealed class RawHttpServer : IAsyncDisposable
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
         using (client)
-        await using (var stream = client.GetStream())
+        await using (var networkStream = client.GetStream())
         {
+            Stream stream = networkStream;
+            SslStream? sslStream = null;
+            if (_security.TlsCertificate is not null)
+            {
+                sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false);
+                try
+                {
+                    using var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    hsCts.CancelAfter(_security.TlsHandshakeTimeout);
+                    var serverAuth = new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _security.TlsCertificate,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = _security.EnabledProtocols,
+                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                    };
+                    await sslStream.AuthenticateAsServerAsync(serverAuth, hsCts.Token).ConfigureAwait(false);
+                    stream = sslStream;
+                }
+                catch
+                {
+                    await sslStream.DisposeAsync().ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            try
+            {
             var reader = new BufferedStreamReader(stream);
 
             while (!ct.IsCancellationRequested)
@@ -343,7 +391,7 @@ public sealed class RawHttpServer : IAsyncDisposable
                             Headers = new(StringComparer.OrdinalIgnoreCase) { ["Connection"] = "close" },
                             Body = []
                         };
-                        var errCtx = new RawHttpContext(dummy, stream);
+                        var errCtx = new RawHttpContext(dummy, stream, _security);
                         await errCtx.SendTextAsync(ex.StatusCode, ex.Message, "text/plain; charset=utf-8", ct).ConfigureAwait(false);
                     }
                     catch { }
@@ -368,12 +416,32 @@ public sealed class RawHttpServer : IAsyncDisposable
 
                 if (request is null) break;
 
-                var context = new RawHttpContext(request, stream);
+                var context = new RawHttpContext(request, stream, _security);
                 try
                 {
                     if (string.Equals(request.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                     {
                         await context.SendEmptyAsync(204, ct).ConfigureAwait(false);
+                    }
+                    else if (!_security.IsHostAllowed(request, Host))
+                    {
+                        await context.SendTextAsync(403, "Forbidden: invalid Host header.", ct: ct).ConfigureAwait(false);
+                    }
+                    else if (request.IsWebSocketUpgrade && !_security.IsWebSocketOriginAllowed(request, Host))
+                    {
+                        await context.SendTextAsync(403, "Forbidden: invalid WebSocket Origin.", ct: ct).ConfigureAwait(false);
+                    }
+                    else if (!_security.IsTokenAuthorized(request))
+                    {
+                        await context.SendBytesAsync(
+                            401,
+                            Encoding.UTF8.GetBytes("Unauthorized: missing or invalid auth token."),
+                            "text/plain; charset=utf-8",
+                            ct,
+                            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["WWW-Authenticate"] = "Bearer"
+                            }).ConfigureAwait(false);
                     }
                     else
                     {
@@ -403,6 +471,14 @@ public sealed class RawHttpServer : IAsyncDisposable
 
                 if (context.UpgradedToWebSocket || !request.WantsKeepAlive)
                     break;
+            }
+            }
+            finally
+            {
+                if (sslStream is not null)
+                {
+                    await sslStream.DisposeAsync().ConfigureAwait(false);
+                }
             }
         }
     }

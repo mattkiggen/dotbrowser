@@ -20,14 +20,16 @@ dotbrowser snapshot https://example.com --diff
 dotbrowser extract https://example.com --spec '{"title":"h1","links":{"selector":"a","all":true,"attr":"href"}}'
 dotbrowser eval https://example.com "document.title"
 
-# Rendering
+# Rendering & TLS inspection
 dotbrowser screenshot https://example.com -o out.png --full-page --viewport 1280x720
 dotbrowser pdf https://example.com -o out.pdf --viewport 1280x720
+dotbrowser tls https://example.com --json
 
-# Protocol servers
+# Protocol servers (optional HTTPS/WSS + bearer token auth)
 dotbrowser serve --cdp --webdriver --port 9222 --wd-port 4444 --host 127.0.0.1
+dotbrowser serve --cdp --tls-self-signed --auth-token secret --port 9222
 dotbrowser mcp --viewport 1280x720
-dotbrowser mcp --http --port 3000 --host 127.0.0.1
+dotbrowser mcp --http --port 3000 --host 127.0.0.1 --tls-self-signed --auth-token secret
 ```
 
 ### Flags
@@ -40,6 +42,17 @@ dotbrowser mcp --http --port 3000 --host 127.0.0.1
   - `--block-private-ips` (blocks loopback, RFC1918, and link-local/metadata IPs including after redirects)
   - `--allow-file-urls` / `--no-file-urls` (`serve` and `mcp` default to `--no-file-urls`; direct CLI fetch defaults to allowing `file://`)
   - `--block-resources image,stylesheet,font` (`image`, `stylesheet`, `script`, `font`, `media`)
+- Outbound TLS & HTTPS:
+  - `--ignore-https-errors` / `--insecure` / `-k`
+  - `--https-only` (upgrade all `http://` requests to `https://`)
+  - `--ca-cert <pem>` (custom root CA bundle), `--pin-cert <sha256>` (certificate pinning), `--check-revocation`
+  - `--client-cert <file>` / `--client-key <file>` / `--client-cert-password <pw>` (mTLS)
+  - `--allow-mixed-content` (active mixed content is blocked by default on `https://` pages)
+- Inbound Server TLS & Auth (`serve`, `mcp --http`):
+  - `--tls-self-signed` (generates in-memory ECDSA P-256 cert with SANs for `localhost`, `127.0.0.1`, `::1`, and `--host`)
+  - `--tls-cert <file>` / `--tls-key <file>` / `--tls-password <pw>` (PEM or PFX/P12)
+  - `--auth-token <token>` (enforced via `Authorization: Bearer`, `X-DotBrowser-Token`, or `?token=`)
+  - Automatic `Host` header DNS-rebinding & WebSocket `Origin` validation on loopback binds
 
 ## CDP (Playwright / Puppeteer)
 
@@ -98,9 +111,9 @@ dotbrowser mcp --http --port 3000 --host 127.0.0.1
 - `POST /mcp`: JSON-RPC 2.0 endpoint
 - `GET /health`: health check (`status`, `name`, `version`, `tools`)
 
-### Exposed Tools (25)
+### Exposed Tools (26)
 
-`browser_navigate`, `browser_snapshot` (supports `interactive`, `diff`), `browser_markdown` (supports `mainOnly`), `browser_html`, `browser_text`, `browser_links`, `browser_click`, `browser_fill`, `browser_select`, `browser_eval`, `browser_screenshot`, `browser_pdf`, `browser_extract`, `browser_back`, `browser_forward`, `browser_reload`, `browser_tabs`, `browser_console`, `browser_wait`, `browser_press_key`, `browser_hover`, `browser_scroll`, `browser_cookies`, `browser_network`, `browser_set_viewport`.
+`browser_navigate`, `browser_snapshot` (supports `interactive`, `diff`), `browser_markdown` (supports `mainOnly`), `browser_html`, `browser_text`, `browser_links`, `browser_click`, `browser_fill`, `browser_select`, `browser_eval`, `browser_screenshot`, `browser_pdf`, `browser_extract`, `browser_back`, `browser_forward`, `browser_reload`, `browser_tabs`, `browser_console`, `browser_wait`, `browser_press_key`, `browser_hover`, `browser_scroll`, `browser_cookies`, `browser_network`, `browser_set_viewport`, `browser_tls`.
 
 ## Build & NativeAOT Publish
 

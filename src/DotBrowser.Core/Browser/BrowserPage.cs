@@ -49,6 +49,9 @@ public sealed class BrowserPage
     public float ScrollY { get; private set; }
     public bool JavaScriptEnabled { get; set; }
     public DomDocument Document { get; private set; }
+    public TlsConnectionInfo? TlsInfo { get; private set; }
+    public bool UpgradeInsecureRequests { get; private set; }
+    private bool _cspBlockScripts;
 
     public IReadOnlyList<JsConsoleEntry> ConsoleLogs => _consoleLogs;
     public IReadOnlyList<NetworkLogEntry> NetworkLogs => _networkLogs;
@@ -542,6 +545,8 @@ public sealed class BrowserPage
     {
         Url = response.Url;
         StatusCode = response.StatusCode;
+        TlsInfo = response.TlsInfo;
+        ParseCspDirectives(response.Headers);
 
         if (addToHistory)
         {
@@ -589,13 +594,16 @@ public sealed class BrowserPage
         if (JavaScriptEnabled)
         {
             InitializeJsRuntime();
-            RunInitScripts();
-            await ExecuteScriptsAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
-            DrainJsAndInvalidate();
+            if (!_cspBlockScripts)
+            {
+                RunInitScripts();
+                await ExecuteScriptsAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
+                DrainJsAndInvalidate();
 
-            DispatchEventIfEnabled(Document, "DOMContentLoaded", bubbles: true, cancelable: false);
-            DispatchEventIfEnabled(Document, "load", bubbles: false, cancelable: false);
-            DrainJsAndInvalidate();
+                DispatchEventIfEnabled(Document, "DOMContentLoaded", bubbles: true, cancelable: false);
+                DispatchEventIfEnabled(Document, "load", bubbles: false, cancelable: false);
+                DrainJsAndInvalidate();
+            }
 
             await ProcessPendingNavigationAsync(redirectDepth, cancellationToken).ConfigureAwait(false);
         }
@@ -744,7 +752,7 @@ public sealed class BrowserPage
             var resolved = BrowserNetworkClient.ResolveUrl(baseUrl, src);
             try
             {
-                var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "document", cancellationToken: cancellationToken)
+                var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "iframe", cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
@@ -796,7 +804,15 @@ public sealed class BrowserPage
                 NetworkResponse resp;
                 try
                 {
-                    resp = Context.Network.FetchSync(resolved, method, headers, bodyBytes, contentType, resourceType: "fetch");
+                    resp = Context.Network.FetchSync(
+                        resolved,
+                        method,
+                        headers,
+                        bodyBytes,
+                        contentType,
+                        resourceType: "fetch",
+                        initiatorUrl: Url,
+                        upgradeInsecure: UpgradeInsecureRequests);
                 }
                 finally
                 {
@@ -829,7 +845,7 @@ public sealed class BrowserPage
             {
                 if (Uri.TryCreate(Url, UriKind.Absolute, out var uri))
                 {
-                    return Context.Cookies.GetCookieHeader(uri);
+                    return Context.Cookies.GetScriptCookieHeader(uri);
                 }
                 return string.Empty;
             },
@@ -837,7 +853,7 @@ public sealed class BrowserPage
             {
                 if (Uri.TryCreate(Url, UriKind.Absolute, out var uri))
                 {
-                    Context.Cookies.SetFromHeader(uri, header);
+                    Context.Cookies.SetFromHeader(uri, header, fromScript: true);
                 }
             },
             OnAlert = message => _consoleLogs.Add(new JsConsoleEntry("info", $"[alert] {message}", DateTimeOffset.UtcNow)),
@@ -1335,7 +1351,17 @@ public sealed class BrowserPage
         Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
         try
         {
-            return await Context.Network.FetchAsync(url, method, headers, body, contentType, cancellationToken, resourceType)
+            var initiator = resourceType.Equals("document", StringComparison.OrdinalIgnoreCase) ? null : Url;
+            return await Context.Network.FetchAsync(
+                    url,
+                    method,
+                    headers,
+                    body,
+                    contentType,
+                    cancellationToken,
+                    resourceType,
+                    initiatorUrl: initiator,
+                    upgradeInsecure: UpgradeInsecureRequests)
                 .ConfigureAwait(false);
         }
         finally
@@ -1352,6 +1378,34 @@ public sealed class BrowserPage
         for (var i = beforeCount; i < logs.Count; i++)
         {
             _networkLogs.Add(logs[i]);
+        }
+    }
+
+    private void ParseCspDirectives(IReadOnlyDictionary<string, string> headers)
+    {
+        UpgradeInsecureRequests = false;
+        _cspBlockScripts = false;
+
+        if (!headers.TryGetValue("Content-Security-Policy", out var csp) || string.IsNullOrWhiteSpace(csp))
+        {
+            return;
+        }
+
+        var directives = csp.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        foreach (var directive in directives)
+        {
+            if (directive.Equals("upgrade-insecure-requests", StringComparison.OrdinalIgnoreCase))
+            {
+                UpgradeInsecureRequests = true;
+            }
+            else if (directive.StartsWith("script-src", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = directive.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (parts.Length >= 2 && parts[1].Equals("'none'", StringComparison.OrdinalIgnoreCase))
+                {
+                    _cspBlockScripts = true;
+                }
+            }
         }
     }
 
