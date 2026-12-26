@@ -158,10 +158,14 @@ public sealed class BrowserPage
         Context.Network.SetUserAgent(userAgent);
     }
 
-    public JsValue Evaluate(string script)
+    public JsValue Evaluate(string script, bool awaitPromise = false)
     {
         EnsureJsRuntime();
         var result = _jsRuntime!.Evaluate(script);
+        if (awaitPromise)
+        {
+            result = _jsRuntime.UnwrapPromise(result);
+        }
         _jsRuntime.DrainMicrotasksAndTimers();
         InvalidateLayout();
         return result;

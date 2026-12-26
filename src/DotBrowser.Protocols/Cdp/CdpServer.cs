@@ -1261,9 +1261,10 @@ public sealed class CdpServer : IAsyncDisposable
                 var expr = GetString(p, "expression") ?? "";
                 var objectGroup = GetString(p, "objectGroup");
                 var returnByValue = GetBool(p, "returnByValue");
+                var awaitPromise = GetBool(p, "awaitPromise");
                 try
                 {
-                    var val = page.Evaluate(expr);
+                    var val = page.Evaluate(expr, awaitPromise);
                     await conn.SendResultAsync(id, sessionId, new JsonObject
                     {
                         ["result"] = ToRemoteObject(val, state, objectGroup, returnByValue)
@@ -1282,6 +1283,7 @@ public sealed class CdpServer : IAsyncDisposable
                 var objectId = GetString(p, "objectId");
                 var objectGroup = GetString(p, "objectGroup");
                 var returnByValue = GetBool(p, "returnByValue");
+                var awaitPromise = GetBool(p, "awaitPromise");
 
                 var thisExpr = "null";
                 if (!string.IsNullOrEmpty(objectId))
@@ -1347,7 +1349,7 @@ public sealed class CdpServer : IAsyncDisposable
                 var script = $"({fnDecl}).call({thisExpr}{(argsExprs.Count > 0 ? ", " + string.Join(", ", argsExprs) : "")})";
                 try
                 {
-                    var val = page.Evaluate(script);
+                    var val = page.Evaluate(script, awaitPromise);
                     await conn.SendResultAsync(id, sessionId, new JsonObject
                     {
                         ["result"] = ToRemoteObject(val, state, objectGroup, returnByValue)
@@ -1548,6 +1550,13 @@ public sealed class CdpServer : IAsyncDisposable
                 {
                     obj["subtype"] = "array";
                     obj["className"] = "Array";
+                }
+                else if (val.Kind == JsValueKind.Object && val.ObjectValue?.ClassName == "Promise")
+                {
+                    obj["subtype"] = "promise";
+                    obj["className"] = "Promise";
+                    obj["description"] = "Promise";
+                    return obj;
                 }
                 else
                 {

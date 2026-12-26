@@ -101,4 +101,50 @@ public class CdpProtocolTests
 
         await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
     }
+
+    [Fact]
+    public async Task CdpServer_AwaitPromise_UnwrapsFulfilledDelayedAndRejectedPromises()
+    {
+        await using var server = new CdpServer(host: "127.0.0.1", port: 0);
+        await server.StartAsync();
+
+        using var http = new HttpClient { BaseAddress = new Uri($"http://{server.Host}:{server.Port}") };
+        var listJson = await http.GetStringAsync("/json/list");
+        using var listDoc = JsonDocument.Parse(listJson);
+        var targetId = listDoc.RootElement[0].GetProperty("id").GetString()!;
+
+        using var ws = new ClientWebSocket();
+        await ws.ConnectAsync(new Uri(server.WebSocketUrl), CancellationToken.None);
+
+        using var attachResp = await SendCdpAsync(ws, 1, "Target.attachToTarget", $"{{\"targetId\":\"{targetId}\",\"flatten\":true}}");
+        var sessionId = attachResp.RootElement.GetProperty("result").GetProperty("sessionId").GetString()!;
+
+        // 1. Immediate Promise.resolve('ok')
+        using var okResp = await SendCdpAsync(ws, 2, "Runtime.evaluate",
+            "{\"expression\":\"Promise.resolve('ok')\",\"returnByValue\":true,\"awaitPromise\":true}", sessionId);
+        Assert.Equal("ok", okResp.RootElement.GetProperty("result").GetProperty("result").GetProperty("value").GetString());
+
+        // 2. Delayed promise via setTimeout
+        using var delayedResp = await SendCdpAsync(ws, 3, "Runtime.evaluate",
+            "{\"expression\":\"new Promise(r => setTimeout(() => r('delayed'), 10))\",\"returnByValue\":true,\"awaitPromise\":true}", sessionId);
+        Assert.Equal("delayed", delayedResp.RootElement.GetProperty("result").GetProperty("result").GetProperty("value").GetString());
+
+        // 3. Rejected promise produces exceptionDetails
+        using var rejResp = await SendCdpAsync(ws, 4, "Runtime.evaluate",
+            "{\"expression\":\"Promise.reject('boom')\",\"returnByValue\":true,\"awaitPromise\":true}", sessionId);
+        Assert.True(rejResp.RootElement.GetProperty("result").TryGetProperty("exceptionDetails", out var exDetails));
+        Assert.Contains("boom", exDetails.GetProperty("text").GetString());
+
+        // 4. Runtime.callFunctionOn with awaitPromise: true
+        using var callResp = await SendCdpAsync(ws, 5, "Runtime.callFunctionOn",
+            "{\"functionDeclaration\":\"function() { return Promise.resolve('from-call'); }\",\"returnByValue\":true,\"awaitPromise\":true}", sessionId);
+        Assert.Equal("from-call", callResp.RootElement.GetProperty("result").GetProperty("result").GetProperty("value").GetString());
+
+        // 5. Without awaitPromise, subtype is 'promise'
+        using var rawResp = await SendCdpAsync(ws, 6, "Runtime.evaluate",
+            "{\"expression\":\"Promise.resolve('raw')\",\"returnByValue\":true,\"awaitPromise\":false}", sessionId);
+        Assert.Equal("promise", rawResp.RootElement.GetProperty("result").GetProperty("result").GetProperty("subtype").GetString());
+
+        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+    }
 }

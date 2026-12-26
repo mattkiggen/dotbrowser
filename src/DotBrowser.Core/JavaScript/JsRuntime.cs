@@ -1588,45 +1588,56 @@ public sealed class JsRuntime
             }
 
             case JsAwaitExpr awaitExpr:
-            {
-                var val = EvalExpr(awaitExpr.Argument, env);
-                if (val.AsObject?.NativeHost is JsPromiseState ps)
-                {
-                    var guard = 0;
-                    while (ps.Status == JsPromiseState.StatusKind.Pending && guard < 256)
-                    {
-                        TickStep();
-                        DrainMicrotasks();
-                        if (ps.Status != JsPromiseState.StatusKind.Pending)
-                        {
-                            break;
-                        }
-
-                        if (!StepNextTimer(allowIntervals: true))
-                        {
-                            break;
-                        }
-
-                        guard++;
-                    }
-
-                    if (ps.Status == JsPromiseState.StatusKind.Fulfilled)
-                    {
-                        return ps.Value;
-                    }
-
-                    if (ps.Status == JsPromiseState.StatusKind.Rejected)
-                    {
-                        throw new JsException(ps.Value);
-                    }
-                }
-
-                return val;
-            }
+                return UnwrapPromise(EvalExpr(awaitExpr.Argument, env));
 
             default:
                 return JsValue.Undefined;
         }
+    }
+
+    public JsValue UnwrapPromise(JsValue value, int maxDepth = 16)
+    {
+        var current = value;
+        for (var depth = 0; depth < maxDepth; depth++)
+        {
+            if (current.AsObject?.NativeHost is not JsPromiseState ps)
+            {
+                return current;
+            }
+
+            var guard = 0;
+            while (ps.Status == JsPromiseState.StatusKind.Pending && guard < 256)
+            {
+                TickStep();
+                DrainMicrotasks();
+                if (ps.Status != JsPromiseState.StatusKind.Pending)
+                {
+                    break;
+                }
+
+                if (!StepNextTimer(allowIntervals: true))
+                {
+                    break;
+                }
+
+                guard++;
+            }
+
+            if (ps.Status == JsPromiseState.StatusKind.Fulfilled)
+            {
+                current = ps.Value;
+                continue;
+            }
+
+            if (ps.Status == JsPromiseState.StatusKind.Rejected)
+            {
+                throw new JsException(ps.Value);
+            }
+
+            return current;
+        }
+
+        return current;
     }
 
     private JsValue EvalUnary(JsUnaryExpr un, JsEnvironment env)
