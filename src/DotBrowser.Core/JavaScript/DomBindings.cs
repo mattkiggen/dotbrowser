@@ -445,6 +445,23 @@ internal sealed class DomBindingContext
         _mutationObservers.Remove(host);
     }
 
+    internal void Clear()
+    {
+        _nodeWrappers.Clear();
+        _iframeWindows.Clear();
+        _styleSheetWrappers.Clear();
+        _adoptedStyleSheets.Clear();
+        _elementScroll.Clear();
+        _listeners.Clear();
+        foreach (var obs in _mutationObservers)
+        {
+            obs.Registrations.Clear();
+            obs.Queue.Clear();
+        }
+        _mutationObservers.Clear();
+        ActiveElement = null;
+    }
+
     private static bool NodesAreEqual(DomNode a, DomNode b)
     {
         if (ReferenceEquals(a, b)) return true;
@@ -2355,6 +2372,20 @@ internal sealed class DomBindingContext
 public static class DomBindings
 {
     private static readonly ConditionalWeakTable<JsRuntime, DomBindingContext> Contexts = new();
+
+    public static void Detach(JsRuntime? runtime)
+    {
+        if (runtime is null)
+        {
+            return;
+        }
+
+        if (Contexts.TryGetValue(runtime, out var ctx))
+        {
+            ctx.Clear();
+            Contexts.Remove(runtime);
+        }
+    }
 
     public static void Attach(JsRuntime runtime, DomDocument document, JsHostCallbacks callbacks)
     {

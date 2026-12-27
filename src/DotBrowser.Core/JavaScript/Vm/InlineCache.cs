@@ -3,42 +3,33 @@ using System.Runtime.CompilerServices;
 namespace DotBrowser.Core.JavaScript.Vm;
 
 /// <summary>
-/// 4-entry polymorphic inline cache (PIC) for property reads.
-/// Caches own fast-shape slots (zero prototype checks) and prototype-chain
-/// fast-shape slots guarded by <see cref="JsShape.ProtoVersion"/> and the
-/// receiver's direct prototype identity.
+/// Compact 4-entry polymorphic inline cache (PIC) for property reads.
+/// Stored inline as a value type inside <see cref="JsBytecodeChunk.GetCaches"/>:
+/// 1 inline monomorphic entry plus a lazily allocated 3-entry overflow array
+/// only when a site sees 2+ distinct shapes.
 /// </summary>
-public sealed class PropertyGetCache
+public struct PropertyGetCache
 {
+    private struct PolyEntry
+    {
+        public int ShapeId;
+        public int Slot;
+        public int ProtoShapeId;
+        public JsObject? ProtoHolder;
+        public JsObject? DirectProto;
+    }
+
     public string Key;
 
     public int ShapeId0;
     public int Slot0;
-    public JsObject? ProtoHolder0;
     public int ProtoShapeId0;
-    private JsObject? _directProto0;
-
-    public int ShapeId1;
-    public int Slot1;
-    public JsObject? ProtoHolder1;
-    public int ProtoShapeId1;
-    private JsObject? _directProto1;
-
-    public int ShapeId2;
-    public int Slot2;
-    public JsObject? ProtoHolder2;
-    public int ProtoShapeId2;
-    private JsObject? _directProto2;
-
-    public int ShapeId3;
-    public int Slot3;
-    public JsObject? ProtoHolder3;
-    public int ProtoShapeId3;
-    private JsObject? _directProto3;
-
     public int ProtoVersion;
+    public JsObject? ProtoHolder0;
+    private JsObject? _directProto0;
+    private PolyEntry[]? _poly;
     public bool Megamorphic;
-    private int _count;
+    private byte _polyCount;
 
     public PropertyGetCache(string key)
     {
@@ -68,54 +59,37 @@ public sealed class PropertyGetCache
                     return true;
                 }
             }
-            else if (shapeId == ShapeId1)
+            else if (_poly is not null)
             {
-                var holder = ProtoHolder1;
-                if (holder is null)
-                {
-                    value = obj.FastGetSlot(Slot1);
-                    return true;
-                }
-
-                if (ProtoVersion == JsShape.ProtoVersion &&
-                    ReferenceEquals(obj.Prototype, _directProto1) &&
-                    holder.FastShapeId == ProtoShapeId1)
-                {
-                    value = holder.FastGetSlot(Slot1);
-                    return true;
-                }
+                return TryGetPoly(obj, shapeId, out value);
             }
-            else if (shapeId == ShapeId2)
+        }
+
+        value = JsValue.Undefined;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetPoly(JsObject obj, int shapeId, out JsValue value)
+    {
+        var poly = _poly!;
+        for (var i = 0; i < poly.Length; i++)
+        {
+            ref var entry = ref poly[i];
+            if (entry.ShapeId == shapeId)
             {
-                var holder = ProtoHolder2;
+                var holder = entry.ProtoHolder;
                 if (holder is null)
                 {
-                    value = obj.FastGetSlot(Slot2);
+                    value = obj.FastGetSlot(entry.Slot);
                     return true;
                 }
 
                 if (ProtoVersion == JsShape.ProtoVersion &&
-                    ReferenceEquals(obj.Prototype, _directProto2) &&
-                    holder.FastShapeId == ProtoShapeId2)
+                    ReferenceEquals(obj.Prototype, entry.DirectProto) &&
+                    holder.FastShapeId == entry.ProtoShapeId)
                 {
-                    value = holder.FastGetSlot(Slot2);
-                    return true;
-                }
-            }
-            else if (shapeId == ShapeId3)
-            {
-                var holder = ProtoHolder3;
-                if (holder is null)
-                {
-                    value = obj.FastGetSlot(Slot3);
-                    return true;
-                }
-
-                if (ProtoVersion == JsShape.ProtoVersion &&
-                    ReferenceEquals(obj.Prototype, _directProto3) &&
-                    holder.FastShapeId == ProtoShapeId3)
-                {
-                    value = holder.FastGetSlot(Slot3);
+                    value = holder.FastGetSlot(entry.Slot);
                     return true;
                 }
             }
@@ -195,7 +169,7 @@ public sealed class PropertyGetCache
             ProtoVersion = protoVersion;
         }
 
-        // Update matching entry in place if present.
+        // Update monomorphic entry in place if matching.
         if (ShapeId0 == shapeId && (holder is null ? ProtoHolder0 is null : ReferenceEquals(_directProto0, directProto)))
         {
             Slot0 = slot;
@@ -205,34 +179,7 @@ public sealed class PropertyGetCache
             return;
         }
 
-        if (ShapeId1 == shapeId && (holder is null ? ProtoHolder1 is null : ReferenceEquals(_directProto1, directProto)))
-        {
-            Slot1 = slot;
-            ProtoHolder1 = holder;
-            ProtoShapeId1 = protoShapeId;
-            _directProto1 = directProto;
-            return;
-        }
-
-        if (ShapeId2 == shapeId && (holder is null ? ProtoHolder2 is null : ReferenceEquals(_directProto2, directProto)))
-        {
-            Slot2 = slot;
-            ProtoHolder2 = holder;
-            ProtoShapeId2 = protoShapeId;
-            _directProto2 = directProto;
-            return;
-        }
-
-        if (ShapeId3 == shapeId && (holder is null ? ProtoHolder3 is null : ReferenceEquals(_directProto3, directProto)))
-        {
-            Slot3 = slot;
-            ProtoHolder3 = holder;
-            ProtoShapeId3 = protoShapeId;
-            _directProto3 = directProto;
-            return;
-        }
-
-        // Fill next empty slot (0..3).
+        // Fill monomorphic slot if empty.
         if (ShapeId0 == 0)
         {
             ShapeId0 = shapeId;
@@ -240,47 +187,61 @@ public sealed class PropertyGetCache
             ProtoHolder0 = holder;
             ProtoShapeId0 = protoShapeId;
             _directProto0 = directProto;
-            _count++;
             return;
         }
 
-        if (ShapeId1 == 0)
+        // Polymorphic overflow (up to 3 additional entries).
+        var poly = _poly;
+        if (poly is not null)
         {
-            ShapeId1 = shapeId;
-            Slot1 = slot;
-            ProtoHolder1 = holder;
-            ProtoShapeId1 = protoShapeId;
-            _directProto1 = directProto;
-            _count++;
-            return;
-        }
+            for (var i = 0; i < poly.Length; i++)
+            {
+                ref var e = ref poly[i];
+                if (e.ShapeId == shapeId && (holder is null ? e.ProtoHolder is null : ReferenceEquals(e.DirectProto, directProto)))
+                {
+                    e.Slot = slot;
+                    e.ProtoHolder = holder;
+                    e.ProtoShapeId = protoShapeId;
+                    e.DirectProto = directProto;
+                    return;
+                }
+            }
 
-        if (ShapeId2 == 0)
-        {
-            ShapeId2 = shapeId;
-            Slot2 = slot;
-            ProtoHolder2 = holder;
-            ProtoShapeId2 = protoShapeId;
-            _directProto2 = directProto;
-            _count++;
-            return;
-        }
+            for (var i = 0; i < poly.Length; i++)
+            {
+                ref var e = ref poly[i];
+                if (e.ShapeId == 0)
+                {
+                    e.ShapeId = shapeId;
+                    e.Slot = slot;
+                    e.ProtoHolder = holder;
+                    e.ProtoShapeId = protoShapeId;
+                    e.DirectProto = directProto;
+                    _polyCount++;
+                    return;
+                }
+            }
 
-        if (ShapeId3 == 0)
-        {
-            ShapeId3 = shapeId;
-            Slot3 = slot;
-            ProtoHolder3 = holder;
-            ProtoShapeId3 = protoShapeId;
-            _directProto3 = directProto;
-            _count++;
-            return;
-        }
-
-        if (_count >= 4)
-        {
+            // Exceeded 4 distinct shapes -> transition to megamorphic and release cached object references.
             Megamorphic = true;
+            ShapeId0 = 0;
+            Slot0 = 0;
+            ProtoShapeId0 = 0;
+            ProtoHolder0 = null;
+            _directProto0 = null;
+            _poly = null;
+            _polyCount = 0;
+            return;
         }
+
+        poly = new PolyEntry[3];
+        poly[0].ShapeId = shapeId;
+        poly[0].Slot = slot;
+        poly[0].ProtoHolder = holder;
+        poly[0].ProtoShapeId = protoShapeId;
+        poly[0].DirectProto = directProto;
+        _poly = poly;
+        _polyCount = 1;
     }
 
     private void ClearProtoEntries()
@@ -292,68 +253,46 @@ public sealed class PropertyGetCache
             ProtoHolder0 = null;
             ProtoShapeId0 = 0;
             _directProto0 = null;
-            _count--;
         }
 
-        if (ProtoHolder1 is not null)
+        var poly = _poly;
+        if (poly is not null)
         {
-            ShapeId1 = 0;
-            Slot1 = 0;
-            ProtoHolder1 = null;
-            ProtoShapeId1 = 0;
-            _directProto1 = null;
-            _count--;
-        }
-
-        if (ProtoHolder2 is not null)
-        {
-            ShapeId2 = 0;
-            Slot2 = 0;
-            ProtoHolder2 = null;
-            ProtoShapeId2 = 0;
-            _directProto2 = null;
-            _count--;
-        }
-
-        if (ProtoHolder3 is not null)
-        {
-            ShapeId3 = 0;
-            Slot3 = 0;
-            ProtoHolder3 = null;
-            ProtoShapeId3 = 0;
-            _directProto3 = null;
-            _count--;
+            for (var i = 0; i < poly.Length; i++)
+            {
+                if (poly[i].ProtoHolder is not null)
+                {
+                    poly[i] = default;
+                    if (_polyCount > 0) _polyCount--;
+                }
+            }
         }
     }
 }
 
 /// <summary>
-/// 4-entry polymorphic inline cache (PIC) for property writes, supporting both
+/// Compact 4-entry polymorphic inline cache (PIC) for property writes, supporting both
 /// in-place slot overwrites and O(1) hidden-class transitions.
+/// Stored inline as a value type inside <see cref="JsBytecodeChunk.SetCaches"/>.
 /// </summary>
-public sealed class PropertySetCache
+public struct PropertySetCache
 {
+    private struct PolyEntry
+    {
+        public int FromShapeId;
+        public int Slot;
+        public JsShape? ToShape;
+    }
+
     public string Key;
 
     public int FromShapeId0;
     public int Slot0;
-    public JsShape? ToShape0;
-
-    public int FromShapeId1;
-    public int Slot1;
-    public JsShape? ToShape1;
-
-    public int FromShapeId2;
-    public int Slot2;
-    public JsShape? ToShape2;
-
-    public int FromShapeId3;
-    public int Slot3;
-    public JsShape? ToShape3;
-
     public int ProtoVersion;
+    public JsShape? ToShape0;
+    private PolyEntry[]? _poly;
     public bool Megamorphic;
-    private int _count;
+    private byte _polyCount;
 
     public PropertySetCache(string key)
     {
@@ -380,46 +319,34 @@ public sealed class PropertySetCache
                     return obj.TryFastTransitionSet(toShape, Slot0, value);
                 }
             }
-            else if (shapeId == FromShapeId1)
+            else if (_poly is not null)
             {
-                var toShape = ToShape1;
-                if (toShape is null)
-                {
-                    obj.FastSetSlot(Slot1, value);
-                    return true;
-                }
-
-                if (ProtoVersion == JsShape.ProtoVersion)
-                {
-                    return obj.TryFastTransitionSet(toShape, Slot1, value);
-                }
+                return TrySetPoly(obj, shapeId, value);
             }
-            else if (shapeId == FromShapeId2)
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TrySetPoly(JsObject obj, int shapeId, JsValue value)
+    {
+        var poly = _poly!;
+        for (var i = 0; i < poly.Length; i++)
+        {
+            ref var entry = ref poly[i];
+            if (entry.FromShapeId == shapeId)
             {
-                var toShape = ToShape2;
+                var toShape = entry.ToShape;
                 if (toShape is null)
                 {
-                    obj.FastSetSlot(Slot2, value);
+                    obj.FastSetSlot(entry.Slot, value);
                     return true;
                 }
 
                 if (ProtoVersion == JsShape.ProtoVersion)
                 {
-                    return obj.TryFastTransitionSet(toShape, Slot2, value);
-                }
-            }
-            else if (shapeId == FromShapeId3)
-            {
-                var toShape = ToShape3;
-                if (toShape is null)
-                {
-                    obj.FastSetSlot(Slot3, value);
-                    return true;
-                }
-
-                if (ProtoVersion == JsShape.ProtoVersion)
-                {
-                    return obj.TryFastTransitionSet(toShape, Slot3, value);
+                    return obj.TryFastTransitionSet(toShape, entry.Slot, value);
                 }
             }
         }
@@ -439,7 +366,7 @@ public sealed class PropertySetCache
 
     public void RecordTransition(int fromShapeId, JsShape toShape, int slot, int protoVersion)
     {
-        if (Megamorphic || fromShapeId == 0)
+        if (Megamorphic || fromShapeId == 0 || toShape.SlotCount > JsShape.MaxFastProperties)
         {
             return;
         }
@@ -466,67 +393,57 @@ public sealed class PropertySetCache
             return;
         }
 
-        if (FromShapeId1 == fromShapeId)
-        {
-            Slot1 = slot;
-            ToShape1 = toShape;
-            return;
-        }
-
-        if (FromShapeId2 == fromShapeId)
-        {
-            Slot2 = slot;
-            ToShape2 = toShape;
-            return;
-        }
-
-        if (FromShapeId3 == fromShapeId)
-        {
-            Slot3 = slot;
-            ToShape3 = toShape;
-            return;
-        }
-
         if (FromShapeId0 == 0)
         {
             FromShapeId0 = fromShapeId;
             Slot0 = slot;
             ToShape0 = toShape;
-            _count++;
             return;
         }
 
-        if (FromShapeId1 == 0)
+        var poly = _poly;
+        if (poly is not null)
         {
-            FromShapeId1 = fromShapeId;
-            Slot1 = slot;
-            ToShape1 = toShape;
-            _count++;
-            return;
-        }
+            for (var i = 0; i < poly.Length; i++)
+            {
+                ref var e = ref poly[i];
+                if (e.FromShapeId == fromShapeId)
+                {
+                    e.Slot = slot;
+                    e.ToShape = toShape;
+                    return;
+                }
+            }
 
-        if (FromShapeId2 == 0)
-        {
-            FromShapeId2 = fromShapeId;
-            Slot2 = slot;
-            ToShape2 = toShape;
-            _count++;
-            return;
-        }
+            for (var i = 0; i < poly.Length; i++)
+            {
+                ref var e = ref poly[i];
+                if (e.FromShapeId == 0)
+                {
+                    e.FromShapeId = fromShapeId;
+                    e.Slot = slot;
+                    e.ToShape = toShape;
+                    _polyCount++;
+                    return;
+                }
+            }
 
-        if (FromShapeId3 == 0)
-        {
-            FromShapeId3 = fromShapeId;
-            Slot3 = slot;
-            ToShape3 = toShape;
-            _count++;
-            return;
-        }
-
-        if (_count >= 4)
-        {
+            // Exceeded 4 distinct shapes -> transition to megamorphic and release cached JsShape references.
             Megamorphic = true;
+            FromShapeId0 = 0;
+            Slot0 = 0;
+            ToShape0 = null;
+            _poly = null;
+            _polyCount = 0;
+            return;
         }
+
+        poly = new PolyEntry[3];
+        poly[0].FromShapeId = fromShapeId;
+        poly[0].Slot = slot;
+        poly[0].ToShape = toShape;
+        _poly = poly;
+        _polyCount = 1;
     }
 
     private void ClearTransitionEntries()
@@ -536,39 +453,28 @@ public sealed class PropertySetCache
             FromShapeId0 = 0;
             Slot0 = 0;
             ToShape0 = null;
-            _count--;
         }
 
-        if (ToShape1 is not null)
+        var poly = _poly;
+        if (poly is not null)
         {
-            FromShapeId1 = 0;
-            Slot1 = 0;
-            ToShape1 = null;
-            _count--;
-        }
-
-        if (ToShape2 is not null)
-        {
-            FromShapeId2 = 0;
-            Slot2 = 0;
-            ToShape2 = null;
-            _count--;
-        }
-
-        if (ToShape3 is not null)
-        {
-            FromShapeId3 = 0;
-            Slot3 = 0;
-            ToShape3 = null;
-            _count--;
+            for (var i = 0; i < poly.Length; i++)
+            {
+                if (poly[i].ToShape is not null)
+                {
+                    poly[i] = default;
+                    if (_polyCount > 0) _polyCount--;
+                }
+            }
         }
     }
 }
 
 /// <summary>
 /// Monomorphic inline cache for global variable slot reads and writes.
+/// Stored inline as a value type inside <see cref="JsBytecodeChunk.GlobalCaches"/>.
 /// </summary>
-public sealed class GlobalVarCache
+public struct GlobalVarCache
 {
     public string Name;
     public int GlobalShapeId;
@@ -577,10 +483,12 @@ public sealed class GlobalVarCache
     public GlobalVarCache(string name)
     {
         Name = name;
+        GlobalShapeId = 0;
+        SlotIndex = -1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool TryGet(JsObject global, out JsValue value)
+    public readonly bool TryGet(JsObject global, out JsValue value)
     {
         var shapeId = global.FastShapeId;
         if (shapeId != 0 && shapeId == GlobalShapeId)
@@ -594,7 +502,7 @@ public sealed class GlobalVarCache
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool TrySet(JsObject global, JsValue value)
+    public readonly bool TrySet(JsObject global, JsValue value)
     {
         var shapeId = global.FastShapeId;
         if (shapeId != 0 && shapeId == GlobalShapeId)

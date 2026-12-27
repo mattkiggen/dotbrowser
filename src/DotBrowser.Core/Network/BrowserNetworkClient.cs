@@ -97,12 +97,14 @@ public sealed class BrowserNetworkClient : IDisposable
 {
     public const string DefaultUserAgent =
         "Mozilla/5.0 (compatible; DotBrowser/1.0; +https://dotbrowser.dev)";
+    public const int MaxLogEntries = 1000;
 
     private readonly SocketsHttpHandler _handler;
     private readonly HttpClient _httpClient;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, string> _extraHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NetworkLogEntry> _logs = [];
+    private long _logSequence;
     private readonly ConcurrentDictionary<string, TlsConnectionInfo> _tlsInfoByAuthority = new(StringComparer.OrdinalIgnoreCase);
     private readonly X509Certificate2Collection? _customCaRoots;
     private string _userAgent;
@@ -155,6 +157,17 @@ public sealed class BrowserNetworkClient : IDisposable
         }
     }
 
+    public long LogSequence
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _logSequence;
+            }
+        }
+    }
+
     public IReadOnlyList<NetworkLogEntry> Logs
     {
         get
@@ -162,6 +175,31 @@ public sealed class BrowserNetworkClient : IDisposable
             lock (_lock)
             {
                 return [.. _logs];
+            }
+        }
+    }
+
+    public void CopyLogsSince(long afterSequence, List<NetworkLogEntry> destination, int maxEntries = MaxLogEntries)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        lock (_lock)
+        {
+            var delta = _logSequence - afterSequence;
+            if (delta <= 0 || _logs.Count == 0)
+            {
+                return;
+            }
+
+            var toCopy = (int)Math.Min(delta, _logs.Count);
+            var start = _logs.Count - toCopy;
+            for (var i = start; i < _logs.Count; i++)
+            {
+                destination.Add(_logs[i]);
+            }
+
+            if (destination.Count > maxEntries)
+            {
+                destination.RemoveRange(0, destination.Count - maxEntries);
             }
         }
     }
@@ -1367,7 +1405,12 @@ public sealed class BrowserNetworkClient : IDisposable
 
         lock (_lock)
         {
+            _logSequence++;
             _logs.Add(entry);
+            if (_logs.Count > MaxLogEntries)
+            {
+                _logs.RemoveRange(0, _logs.Count - MaxLogEntries);
+            }
         }
     }
 

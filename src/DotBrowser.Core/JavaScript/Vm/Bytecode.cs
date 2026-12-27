@@ -289,7 +289,7 @@ internal readonly struct JsInstruction
     public override string ToString() => $"{Op}({A}, {B})";
 }
 
-internal sealed record JsExceptionHandler(
+internal readonly record struct JsExceptionHandler(
     int TryStart,
     int TryEnd,
     int CatchIp,
@@ -297,7 +297,7 @@ internal sealed record JsExceptionHandler(
     int CatchLocalSlot,
     int StackDepth);
 
-internal sealed record JsUpvalueDesc(bool IsLocal, int Index);
+internal readonly record struct JsUpvalueDesc(bool IsLocal, int Index);
 
 internal sealed class JsBytecodeChunk
 {
@@ -312,6 +312,7 @@ internal sealed class JsBytecodeChunk
     public required GlobalVarCache[] GlobalCaches { get; init; }
     public required int LocalCount { get; init; }
     public required int ParamCount { get; init; }
+    public int DeclaredLength { get; init; }
     public required JsUpvalueDesc[] UpvalueDescs { get; init; }
     public required bool[] LocalIsCell { get; init; }
     public required string[] LocalNames { get; init; }
@@ -322,7 +323,5 @@ internal sealed class JsBytecodeChunk
     public bool IsArrow { get; init; }
     public bool IsScript { get; init; }
     public string Name { get; init; } = string.Empty;
-    public IReadOnlyList<JsParam>? SourceParams { get; init; }
-    public IReadOnlyList<JsStmt>? SourceBody { get; init; }
     public bool NeedsArguments { get; init; }
 }

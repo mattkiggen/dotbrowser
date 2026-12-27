@@ -109,6 +109,7 @@ public sealed class BrowserContext : IDisposable
             return false;
         }
 
+        BrowserPage? removed;
         lock (_lock)
         {
             var idx = _pages.FindIndex(p => p.Id.Equals(id, StringComparison.Ordinal));
@@ -116,9 +117,11 @@ public sealed class BrowserContext : IDisposable
             {
                 return false;
             }
+            removed = _pages[idx];
             _pages.RemoveAt(idx);
-            return true;
         }
+        removed.Release();
+        return true;
     }
 
     public Dictionary<string, string> GetStorageBucket(string origin, bool isSession)
@@ -295,11 +298,17 @@ public sealed class BrowserContext : IDisposable
             return;
         }
         _disposed = true;
+        BrowserPage[] pagesToRelease;
         lock (_lock)
         {
+            pagesToRelease = [.. _pages];
             _pages.Clear();
             _localStorage.Clear();
             _sessionStorage.Clear();
+        }
+        foreach (var page in pagesToRelease)
+        {
+            page.Release();
         }
         Network.Dispose();
     }

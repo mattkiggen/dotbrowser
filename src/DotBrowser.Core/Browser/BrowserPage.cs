@@ -15,6 +15,10 @@ public sealed class BrowserPage
 {
     private const int MaxPendingNavigations = 10;
     private const int MaxIframeDepth = 3;
+    private const int MaxHistoryEntries = 50;
+    private const int MaxHistoryInlineHtmlEntries = 5;
+    private const int MaxConsoleLogs = 1000;
+    private const int MaxNetworkLogs = 1000;
 
     private readonly List<HistoryEntry> _history = [];
     private int _historyIndex = -1;
@@ -552,6 +556,9 @@ public sealed class BrowserPage
         int redirectDepth,
         CancellationToken cancellationToken)
     {
+        // Release the previous page's JS heap, DOM, images, and stylesheets before fetching
+        // so peak memory does not hold old + new pages simultaneously.
+        ReleaseCurrentPageState();
         var response = await FetchTrackedAsync(url, "GET", resourceType: "document", cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
@@ -565,29 +572,39 @@ public sealed class BrowserPage
         int redirectDepth,
         CancellationToken cancellationToken)
     {
-        Url = response.Url;
-        StatusCode = response.StatusCode;
-        TlsInfo = response.TlsInfo;
-        ParseCspDirectives(response.Headers);
+        var finalUrl = response.Url;
+        var statusCode = response.StatusCode;
+        var tlsInfo = response.TlsInfo;
+        var headers = response.Headers;
+        var isPlainOrJson = response.IsPlainText || response.IsJson;
+        var bodyText = response.GetBodyAsString();
+        // Drop reference to the raw NetworkResponse byte[] before parsing/executing JS.
+        response = null!;
+
+        Url = finalUrl;
+        StatusCode = statusCode;
+        TlsInfo = tlsInfo;
+        ParseCspDirectives(headers);
 
         if (addToHistory)
         {
-            PushHistory(response.Url, inlineHtml: null);
+            PushHistory(finalUrl, inlineHtml: null);
         }
 
         string html;
-        if (response.IsPlainText || response.IsJson)
+        if (isPlainOrJson)
         {
-            var encoded = WebUtility.HtmlEncode(response.GetBodyAsString());
-            var titleEncoded = WebUtility.HtmlEncode(response.Url);
+            var encoded = WebUtility.HtmlEncode(bodyText);
+            var titleEncoded = WebUtility.HtmlEncode(finalUrl);
             html = $"<!DOCTYPE html><html><head><title>{titleEncoded}</title></head><body><pre>{encoded}</pre></body></html>";
         }
         else
         {
-            html = response.GetBodyAsString();
+            html = bodyText;
         }
+        bodyText = null!;
 
-        await LoadHtmlDocumentAsync(html, response.Url, loadExternalResources: true, redirectDepth, cancellationToken)
+        await LoadHtmlDocumentAsync(html, finalUrl, loadExternalResources: true, redirectDepth, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -598,12 +615,8 @@ public sealed class BrowserPage
         int redirectDepth,
         CancellationToken cancellationToken)
     {
+        ReleaseCurrentPageState();
         Document = HtmlParser.Parse(html, baseUrl, Context.Options.MaxDomNodes);
-        _stylesheets.Clear();
-        _linkStylesheets.Clear();
-        _styleSheetCache.Clear();
-        _stylesDirty = true;
-        _images.Clear();
         _executedScripts.Clear();
         _loadedLinks.Clear();
         _pendingScripts.Clear();
@@ -684,7 +697,7 @@ public sealed class BrowserPage
                 }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
                 {
-                    _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                    AddConsoleLog("warn", $"Failed to load stylesheet {resolved}: {ex.Message}");
                 }
             }
         }
@@ -730,7 +743,7 @@ public sealed class BrowserPage
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
             {
-                _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load image {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                AddConsoleLog("warn", $"Failed to load image {resolved}: {ex.Message}");
             }
         }
     }
@@ -790,7 +803,7 @@ public sealed class BrowserPage
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
             {
-                _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load iframe {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                AddConsoleLog("warn", $"Failed to load iframe {resolved}: {ex.Message}");
             }
         }
     }
@@ -800,7 +813,14 @@ public sealed class BrowserPage
         _jsRuntime = new JsRuntime(maxSteps: 5_000_000);
         _jsCallbacks = new JsHostCallbacks
         {
-            OnConsole = entry => _consoleLogs.Add(entry),
+            OnConsole = entry =>
+            {
+                _consoleLogs.Add(entry);
+                if (_consoleLogs.Count > MaxConsoleLogs)
+                {
+                    _consoleLogs.RemoveRange(0, _consoleLogs.Count - MaxConsoleLogs);
+                }
+            },
             OnNavigate = targetUrl => _pendingNavigationUrl = targetUrl,
             OnReload = () => _pendingReload = true,
             OnHistoryGo = delta => _pendingHistoryDelta = delta,
@@ -821,7 +841,7 @@ public sealed class BrowserPage
                     }
                 }
 
-                var beforeCount = Context.Network.Logs.Count;
+                var beforeSeq = Context.Network.LogSequence;
                 Interlocked.Increment(ref _inFlightRequests);
                 Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
                 NetworkResponse resp;
@@ -841,7 +861,7 @@ public sealed class BrowserPage
                 {
                     Interlocked.Decrement(ref _inFlightRequests);
                     Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
-                    CaptureNewNetworkLogs(beforeCount);
+                    CaptureNewNetworkLogs(beforeSeq);
                 }
 
                 var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -879,7 +899,7 @@ public sealed class BrowserPage
                     Context.Cookies.SetFromHeader(uri, header, fromScript: true);
                 }
             },
-            OnAlert = message => _consoleLogs.Add(new JsConsoleEntry("info", $"[alert] {message}", DateTimeOffset.UtcNow)),
+            OnAlert = message => AddConsoleLog("info", $"[alert] {message}"),
             OnDomMutated = () =>
             {
                 _stylesDirty = true;
@@ -988,13 +1008,13 @@ public sealed class BrowserPage
                     }
                     else
                     {
-                        _consoleLogs.Add(new JsConsoleEntry("warn", $"Script {resolved} returned HTTP {resp.StatusCode}", DateTimeOffset.UtcNow));
+                        AddConsoleLog("warn", $"Script {resolved} returned HTTP {resp.StatusCode}");
                         DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
                     }
                 }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
                 {
-                    _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load script {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                    AddConsoleLog("warn", $"Failed to load script {resolved}: {ex.Message}");
                     DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
                 }
             }
@@ -1153,8 +1173,10 @@ public sealed class BrowserPage
             }
 
             // Apply fetched stylesheets and dispatch load/error in queue order.
-            foreach (var res in linkResults)
+            for (var i = 0; i < linkResults.Length; i++)
             {
+                var res = linkResults[i];
+                linkResults[i] = null!;
                 if (res.Response is { IsSuccessStatusCode: true } resp)
                 {
                     var cssText = resp.GetBodyAsString();
@@ -1170,11 +1192,12 @@ public sealed class BrowserPage
                 {
                     if (res.Error is not null)
                     {
-                        _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {res.ResolvedUrl}: {res.Error}", DateTimeOffset.UtcNow));
+                        AddConsoleLog("warn", $"Failed to load stylesheet {res.ResolvedUrl}: {res.Error}");
                     }
                     DispatchEventIfEnabled(res.Element, "error", bubbles: false, cancelable: false);
                 }
             }
+            linkResults = [];
 
             // Execute inline & fetched external scripts in exact original queue order.
             foreach (var (scriptEl, resolvedUrl) in scriptItems)
@@ -1192,17 +1215,20 @@ public sealed class BrowserPage
                             ExecuteScriptSafely(inline, Url);
                         }
                     }
-                    else if (scriptResultMap.TryGetValue(scriptEl, out var res))
+                    else if (scriptResultMap.Remove(scriptEl, out var res))
                     {
                         if (res.Response is { IsSuccessStatusCode: true } resp)
                         {
-                            ExecuteScriptSafely(resp.GetBodyAsString(), res.ResolvedUrl);
+                            var scriptSource = resp.GetBodyAsString();
+                            var resUrl = res.ResolvedUrl;
+                            res = null!;
+                            ExecuteScriptSafely(scriptSource, resUrl);
                             DispatchEventIfEnabled(scriptEl, "load", bubbles: false, cancelable: false);
                         }
                         else
                         {
                             var detail = res.Error ?? (res.Response is not null ? $"HTTP {res.Response.StatusCode}" : "unknown error");
-                            _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load script {res.ResolvedUrl}: {detail}", DateTimeOffset.UtcNow));
+                            AddConsoleLog("warn", $"Failed to load script {res.ResolvedUrl}: {detail}");
                             DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
                         }
                     }
@@ -1212,6 +1238,8 @@ public sealed class BrowserPage
                     _currentScript = prevScript;
                 }
             }
+            scriptResults = [];
+            scriptResultMap.Clear();
 
             DrainJsAndInvalidate();
         }
@@ -1230,7 +1258,7 @@ public sealed class BrowserPage
         }
         catch (Exception ex)
         {
-            _consoleLogs.Add(new JsConsoleEntry("error", $"Script error in {source}: {ex.Message}", DateTimeOffset.UtcNow));
+            AddConsoleLog("error", $"Script error in {source}: {ex.Message}");
         }
     }
 
@@ -1565,7 +1593,7 @@ public sealed class BrowserPage
         }
         catch (Exception ex)
         {
-            _consoleLogs.Add(new JsConsoleEntry("error", $"Event '{eventType}' error: {ex.Message}", DateTimeOffset.UtcNow));
+            AddConsoleLog("error", $"Event '{eventType}' error: {ex.Message}");
             return false;
         }
     }
@@ -1580,7 +1608,7 @@ public sealed class BrowserPage
             }
             catch (Exception ex)
             {
-                _consoleLogs.Add(new JsConsoleEntry("error", $"Microtask/timer error: {ex.Message}", DateTimeOffset.UtcNow));
+                AddConsoleLog("error", $"Microtask/timer error: {ex.Message}");
             }
         }
         _stylesDirty = true;
@@ -1664,6 +1692,55 @@ public sealed class BrowserPage
         _cachedLayout = null;
     }
 
+    internal void Release()
+    {
+        ReleaseCurrentPageState();
+        _networkLogs.Clear();
+        _history.Clear();
+        _historyIndex = -1;
+    }
+
+    private void ReleaseCurrentPageState()
+    {
+        var oldRuntime = _jsRuntime;
+        _jsRuntime = null;
+        _jsCallbacks = null;
+        if (oldRuntime is not null)
+        {
+            DomBindings.Detach(oldRuntime);
+        }
+
+        _currentScript = null;
+        _cachedStyles = null;
+        _cachedLayout = null;
+        _lastSnapshot = null;
+        _pendingNavigationUrl = null;
+        _pendingReload = false;
+        _pendingHistoryDelta = 0;
+        _stylesheets.Clear();
+        _linkStylesheets.Clear();
+        _styleSheetCache.Clear();
+        _images.Clear();
+        _executedScripts.Clear();
+        _loadedLinks.Clear();
+        _pendingScripts.Clear();
+        _pendingLinks.Clear();
+        _consoleLogs.Clear();
+        _stylesDirty = true;
+        ScrollX = 0;
+        ScrollY = 0;
+        Document = new DomDocument(Url);
+    }
+
+    private void AddConsoleLog(string level, string text)
+    {
+        _consoleLogs.Add(new JsConsoleEntry(level, text, DateTimeOffset.UtcNow));
+        if (_consoleLogs.Count > MaxConsoleLogs)
+        {
+            _consoleLogs.RemoveRange(0, _consoleLogs.Count - MaxConsoleLogs);
+        }
+    }
+
     private void PushHistory(string url, string? inlineHtml)
     {
         if (_historyIndex < _history.Count - 1)
@@ -1671,6 +1748,21 @@ public sealed class BrowserPage
             _history.RemoveRange(_historyIndex + 1, _history.Count - _historyIndex - 1);
         }
         _history.Add(new HistoryEntry(url, inlineHtml));
+        if (_history.Count > MaxHistoryEntries)
+        {
+            _history.RemoveAt(0);
+        }
+
+        // Drop inline HTML bodies from older history entries to bound retained memory.
+        var inlineCutoff = _history.Count - MaxHistoryInlineHtmlEntries;
+        for (var i = 0; i < inlineCutoff; i++)
+        {
+            if (_history[i].InlineHtml is not null)
+            {
+                _history[i] = _history[i] with { InlineHtml = null };
+            }
+        }
+
         _historyIndex = _history.Count - 1;
     }
 
@@ -1683,7 +1775,7 @@ public sealed class BrowserPage
         string resourceType = "other",
         CancellationToken cancellationToken = default)
     {
-        var beforeCount = Context.Network.Logs.Count;
+        var beforeSeq = Context.Network.LogSequence;
         Interlocked.Increment(ref _inFlightRequests);
         Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
         try
@@ -1705,17 +1797,13 @@ public sealed class BrowserPage
         {
             Interlocked.Decrement(ref _inFlightRequests);
             Volatile.Write(ref _lastNetworkActivityTicks, Stopwatch.GetTimestamp());
-            CaptureNewNetworkLogs(beforeCount);
+            CaptureNewNetworkLogs(beforeSeq);
         }
     }
 
-    private void CaptureNewNetworkLogs(int beforeCount)
+    private void CaptureNewNetworkLogs(long afterSequence)
     {
-        var logs = Context.Network.Logs;
-        for (var i = beforeCount; i < logs.Count; i++)
-        {
-            _networkLogs.Add(logs[i]);
-        }
+        Context.Network.CopyLogsSince(afterSequence, _networkLogs, MaxNetworkLogs);
     }
 
     private void ParseCspDirectives(IReadOnlyDictionary<string, string> headers)

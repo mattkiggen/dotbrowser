@@ -163,11 +163,14 @@ public class JsObject
             _shape = JsShape.Empty;
             _slots = [];
         }
-        else
-        {
-            _dict = new Dictionary<string, JsPropertyDescriptor>(StringComparer.Ordinal);
-        }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Dictionary<string, JsPropertyDescriptor> EnsureDict() =>
+        _dict ??= new Dictionary<string, JsPropertyDescriptor>(StringComparer.Ordinal);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected bool HasOwnDictKey(string key) => _dict is not null && _dict.ContainsKey(key);
 
     internal int FastShapeId
     {
@@ -198,7 +201,10 @@ public class JsObject
     internal bool TryFastTransitionSet(JsShape targetShape, int slot, JsValue value)
     {
         var currentShape = _shape;
-        if (currentShape is null || !ReferenceEquals(targetShape.Parent, currentShape) || slot != currentShape.SlotCount)
+        if (currentShape is null ||
+            slot >= JsShape.MaxFastProperties ||
+            !ReferenceEquals(targetShape.Parent, currentShape) ||
+            slot != currentShape.SlotCount)
         {
             return false;
         }
@@ -206,7 +212,7 @@ public class JsObject
         var slots = _slots!;
         if ((uint)slot >= (uint)slots.Length)
         {
-            var newCap = slots.Length == 0 ? 4 : slots.Length * 2;
+            var newCap = slots.Length == 0 ? 4 : Math.Min(JsShape.MaxFastProperties, slots.Length * 2);
             var grown = new JsValue[newCap];
             if (slot > 0)
             {
@@ -250,7 +256,13 @@ public class JsObject
             return false;
         }
 
-        return _dict!.TryGetValue(key, out desc);
+        if (_dict is not null)
+        {
+            return _dict.TryGetValue(key, out desc);
+        }
+
+        desc = null;
+        return false;
     }
 
     private Dictionary<string, JsPropertyDescriptor> ConvertToDictionaryMode()
@@ -311,7 +323,7 @@ public class JsObject
                     return current._slots![slot];
                 }
             }
-            else if (current._dict!.TryGetValue(key, out var desc))
+            else if (current._dict is not null && current._dict.TryGetValue(key, out var desc))
             {
                 if (desc.IsAccessor)
                 {
@@ -324,6 +336,10 @@ public class JsObject
                 }
 
                 return desc.Value;
+            }
+            else if (current is JsFunction jsFn && jsFn.TryGetVirtualOwnValue(key, out var fnVal))
+            {
+                return fnVal;
             }
 
             current = current._prototype;
@@ -348,7 +364,7 @@ public class JsObject
                 return;
             }
         }
-        else if (_dict!.TryGetValue(key, out var ownDesc))
+        else if (_dict is not null && _dict.TryGetValue(key, out var ownDesc))
         {
             if (ownDesc.IsAccessor)
             {
@@ -384,7 +400,7 @@ public class JsObject
                     break;
                 }
             }
-            else if (proto._dict!.TryGetValue(key, out var protoDesc))
+            else if (proto._dict is not null && proto._dict.TryGetValue(key, out var protoDesc))
             {
                 if (protoDesc.IsAccessor)
                 {
@@ -403,18 +419,45 @@ public class JsObject
 
                 break;
             }
+            else if (proto is JsFunction protoFn && protoFn.TryGetVirtualOwnWritable(key, out var protoWritable))
+            {
+                if (!protoWritable)
+                {
+                    return;
+                }
+
+                break;
+            }
 
             proto = proto._prototype;
         }
 
         if (ownShape is not null)
         {
+            if (ownShape.SlotCount >= JsShape.MaxFastProperties)
+            {
+                var dict = ConvertToDictionaryMode();
+                dict[key] = new JsPropertyDescriptor
+                {
+                    Value = value,
+                    Writable = true,
+                    Enumerable = true,
+                    Configurable = true,
+                };
+                if (IsPrototypeObject)
+                {
+                    JsShape.BumpProtoVersion();
+                }
+
+                return;
+            }
+
             var nextShape = ownShape.GetOrAddTransition(key, out var newSlot);
             TryFastTransitionSet(nextShape, newSlot, value);
             return;
         }
 
-        _dict![key] = new JsPropertyDescriptor
+        EnsureDict()[key] = new JsPropertyDescriptor
         {
             Value = value,
             Writable = true,
@@ -429,7 +472,7 @@ public class JsObject
     }
 
     public virtual bool HasOwnProperty(string key) =>
-        _shape is { } shape ? shape.TryGetSlot(key, out _) : _dict!.ContainsKey(key);
+        _shape is { } shape ? shape.TryGetSlot(key, out _) : (_dict is not null && _dict.ContainsKey(key));
 
     public virtual bool HasProperty(string key)
     {
@@ -461,7 +504,7 @@ public class JsObject
             return dict.Remove(key);
         }
 
-        if (_dict!.TryGetValue(key, out var desc))
+        if (_dict is not null && _dict.TryGetValue(key, out var desc))
         {
             if (!desc.Configurable)
             {
@@ -498,9 +541,12 @@ public class JsObject
                     return;
                 }
 
-                var nextShape = shape.GetOrAddTransition(key, out var newSlot);
-                TryFastTransitionSet(nextShape, newSlot, descriptor.Value);
-                return;
+                if (shape.SlotCount < JsShape.MaxFastProperties)
+                {
+                    var nextShape = shape.GetOrAddTransition(key, out var newSlot);
+                    TryFastTransitionSet(nextShape, newSlot, descriptor.Value);
+                    return;
+                }
             }
         }
 
@@ -535,9 +581,12 @@ public class JsObject
                     return;
                 }
 
-                var nextShape = shape.GetOrAddTransition(key, out var newSlot);
-                TryFastTransitionSet(nextShape, newSlot, value);
-                return;
+                if (shape.SlotCount < JsShape.MaxFastProperties)
+                {
+                    var nextShape = shape.GetOrAddTransition(key, out var newSlot);
+                    TryFastTransitionSet(nextShape, newSlot, value);
+                    return;
+                }
             }
         }
 
@@ -620,7 +669,12 @@ public class JsObject
             yield break;
         }
 
-        foreach (var kv in _dict!)
+        if (_dict is null)
+        {
+            yield break;
+        }
+
+        foreach (var kv in _dict)
         {
             if (kv.Value.Enumerable && !kv.Key.StartsWith('\0'))
             {
@@ -643,7 +697,12 @@ public class JsObject
             yield break;
         }
 
-        foreach (var key in _dict!.Keys)
+        if (_dict is null)
+        {
+            yield break;
+        }
+
+        foreach (var key in _dict.Keys)
         {
             yield return key;
         }
@@ -961,6 +1020,16 @@ public sealed class JsArray : JsObject
 
 public sealed class JsFunction : JsObject
 {
+    private const byte MaskName = 1 << 0;
+    private const byte MaskLength = 1 << 1;
+    private const byte MaskPrototype = 1 << 2;
+    private const byte AllMaterializedMask = MaskName | MaskLength | MaskPrototype;
+
+    private readonly JsObject? _objectPrototype;
+    private int _paramCount;
+    private JsObject? _lazyPrototype;
+    private byte _materializedMask;
+
     public string Name { get; set; }
     internal IReadOnlyList<JsParam> Parameters { get; }
     internal IReadOnlyList<JsStmt> Body { get; }
@@ -976,6 +1045,12 @@ public sealed class JsFunction : JsObject
     internal object? CompiledChunk { get; set; }
     internal JsVmCell[]? Upvalues { get; set; }
 
+    internal int RawLength
+    {
+        get => _paramCount;
+        set => _paramCount = value;
+    }
+
     internal JsFunction(
         string name,
         IReadOnlyList<JsParam> parameters,
@@ -985,7 +1060,8 @@ public sealed class JsFunction : JsObject
         JsObject? objectPrototype = null,
         bool isArrow = false,
         bool isAsync = false,
-        JsExpr? expressionBody = null)
+        JsExpr? expressionBody = null,
+        int? declaredLength = null)
         : base(functionPrototype)
     {
         Name = name;
@@ -995,27 +1071,245 @@ public sealed class JsFunction : JsObject
         Closure = closure;
         IsArrow = isArrow;
         IsAsync = isAsync;
+        _objectPrototype = objectPrototype;
         ClassName = "Function";
 
-        DefineValue("name", JsValue.FromString(name), writable: false, enumerable: false, configurable: true);
-        var paramCount = 0;
-        foreach (var p in parameters)
+        if (declaredLength.HasValue)
         {
-            if (p.IsRest || p.DefaultValue is not null)
+            _paramCount = declaredLength.Value;
+        }
+        else
+        {
+            var paramCount = 0;
+            for (var i = 0; i < parameters.Count; i++)
             {
-                break;
+                var p = parameters[i];
+                if (p.IsRest || p.DefaultValue is not null)
+                {
+                    break;
+                }
+
+                paramCount++;
             }
 
-            paramCount++;
+            _paramCount = paramCount;
         }
 
-        DefineValue("length", JsValue.FromNumber(paramCount), writable: false, enumerable: false, configurable: true);
-
-        if (!isArrow)
+        if (isArrow)
         {
-            var protoObj = new JsObject(objectPrototype);
-            protoObj.DefineValue("constructor", JsValue.FromFunction(this), writable: true, enumerable: false, configurable: true);
-            DefineValue("prototype", JsValue.FromObject(protoObj), writable: true, enumerable: false, configurable: false);
+            _materializedMask = MaskPrototype;
+        }
+    }
+
+    private JsObject EnsureLazyPrototype()
+    {
+        var proto = _lazyPrototype;
+        if (proto is null)
+        {
+            proto = new JsObject(_objectPrototype);
+            proto.DefineValue("constructor", JsValue.FromFunction(this), writable: true, enumerable: false, configurable: true);
+            proto.IsPrototypeObject = true;
+            _lazyPrototype = proto;
+        }
+
+        return proto;
+    }
+
+    internal bool TryGetVirtualOwnValue(string key, out JsValue value)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name" when (_materializedMask & MaskName) == 0 && !HasOwnDictKey("name"):
+                    value = JsValue.FromString(Name);
+                    return true;
+                case "length" when (_materializedMask & MaskLength) == 0 && !HasOwnDictKey("length"):
+                    value = JsValue.FromNumber(_paramCount);
+                    return true;
+                case "prototype" when !IsArrow && (_materializedMask & MaskPrototype) == 0 && !HasOwnDictKey("prototype"):
+                    value = JsValue.FromObject(EnsureLazyPrototype());
+                    return true;
+            }
+        }
+
+        value = JsValue.Undefined;
+        return false;
+    }
+
+    internal bool TryGetVirtualOwnWritable(string key, out bool writable)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name" when (_materializedMask & MaskName) == 0 && !HasOwnDictKey("name"):
+                case "length" when (_materializedMask & MaskLength) == 0 && !HasOwnDictKey("length"):
+                    writable = false;
+                    return true;
+                case "prototype" when !IsArrow && (_materializedMask & MaskPrototype) == 0 && !HasOwnDictKey("prototype"):
+                    writable = true;
+                    return true;
+            }
+        }
+
+        writable = true;
+        return false;
+    }
+
+    public override JsValue GetProperty(string key, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        if (TryGetVirtualOwnValue(key, out var value))
+        {
+            return value;
+        }
+
+        return base.GetProperty(key, runtime, receiver);
+    }
+
+    public override void SetProperty(string key, JsValue value, JsRuntime? runtime = null, JsValue? receiver = null)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name" when (_materializedMask & MaskName) == 0 && !HasOwnDictKey("name"):
+                case "length" when (_materializedMask & MaskLength) == 0 && !HasOwnDictKey("length"):
+                    return;
+                case "prototype" when !IsArrow && (_materializedMask & MaskPrototype) == 0 && !HasOwnDictKey("prototype"):
+                    _materializedMask |= MaskPrototype;
+                    _lazyPrototype = null;
+                    base.DefineProperty("prototype", new JsPropertyDescriptor
+                    {
+                        Value = value,
+                        Writable = true,
+                        Enumerable = false,
+                        Configurable = false,
+                    });
+                    return;
+            }
+        }
+
+        base.SetProperty(key, value, runtime, receiver);
+    }
+
+    public override bool HasOwnProperty(string key)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name" when (_materializedMask & MaskName) == 0:
+                case "length" when (_materializedMask & MaskLength) == 0:
+                case "prototype" when !IsArrow && (_materializedMask & MaskPrototype) == 0:
+                    return true;
+            }
+        }
+
+        return base.HasOwnProperty(key);
+    }
+
+    public override bool DeleteProperty(string key)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name" when (_materializedMask & MaskName) == 0:
+                    _materializedMask |= MaskName;
+                    return !HasOwnDictKey("name") || base.DeleteProperty("name");
+                case "length" when (_materializedMask & MaskLength) == 0:
+                    _materializedMask |= MaskLength;
+                    return !HasOwnDictKey("length") || base.DeleteProperty("length");
+                case "prototype" when !IsArrow && (_materializedMask & MaskPrototype) == 0 && !HasOwnDictKey("prototype"):
+                    return false;
+            }
+        }
+
+        return base.DeleteProperty(key);
+    }
+
+    public override void DefineProperty(string key, JsPropertyDescriptor descriptor)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name":
+                    _materializedMask |= MaskName;
+                    break;
+                case "length":
+                    _materializedMask |= MaskLength;
+                    break;
+                case "prototype" when !IsArrow:
+                    _materializedMask |= MaskPrototype;
+                    _lazyPrototype = null;
+                    break;
+            }
+        }
+
+        base.DefineProperty(key, descriptor);
+    }
+
+    internal override bool TryGetOwnDescriptor(string key, out JsPropertyDescriptor? desc)
+    {
+        if (_materializedMask != AllMaterializedMask && key.Length >= 4)
+        {
+            switch (key)
+            {
+                case "name" when (_materializedMask & MaskName) == 0 && !HasOwnDictKey("name"):
+                    desc = new JsPropertyDescriptor
+                    {
+                        Value = JsValue.FromString(Name),
+                        Writable = false,
+                        Enumerable = false,
+                        Configurable = true,
+                    };
+                    return true;
+                case "length" when (_materializedMask & MaskLength) == 0 && !HasOwnDictKey("length"):
+                    desc = new JsPropertyDescriptor
+                    {
+                        Value = JsValue.FromNumber(_paramCount),
+                        Writable = false,
+                        Enumerable = false,
+                        Configurable = true,
+                    };
+                    return true;
+                case "prototype" when !IsArrow && (_materializedMask & MaskPrototype) == 0 && !HasOwnDictKey("prototype"):
+                    desc = new JsPropertyDescriptor
+                    {
+                        Value = JsValue.FromObject(EnsureLazyPrototype()),
+                        Writable = true,
+                        Enumerable = false,
+                        Configurable = false,
+                    };
+                    return true;
+            }
+        }
+
+        return base.TryGetOwnDescriptor(key, out desc);
+    }
+
+    public override IEnumerable<string> OwnAllKeys()
+    {
+        if ((_materializedMask & MaskName) == 0 && !HasOwnDictKey("name"))
+        {
+            yield return "name";
+        }
+
+        if ((_materializedMask & MaskLength) == 0 && !HasOwnDictKey("length"))
+        {
+            yield return "length";
+        }
+
+        if (!IsArrow && (_materializedMask & MaskPrototype) == 0 && !HasOwnDictKey("prototype"))
+        {
+            yield return "prototype";
+        }
+
+        foreach (var key in base.OwnAllKeys())
+        {
+            yield return key;
         }
     }
 }

@@ -37,9 +37,10 @@ internal sealed class JsGeneratorState
 
 internal sealed class BytecodeVm
 {
-    private const int InitialStackSize = 4096;
+    private const int InitialStackSize = 2048;
+    private const int InitialFrames = 64;
     private const int MaxFrames = 4096;
-    private const int InitialTryStackSize = 128;
+    private const int InitialTryStackSize = 64;
 
     private enum PendingCompletionKind : byte
     {
@@ -79,7 +80,8 @@ internal sealed class BytecodeVm
     private readonly JsRuntime _runtime;
     private JsValue[] _stack = new JsValue[InitialStackSize];
     private int _sp;
-    private readonly CallFrame[] _frames = new CallFrame[MaxFrames];
+    private int _stackHighWater;
+    private CallFrame[] _frames = new CallFrame[InitialFrames];
     private int _fp;
     private TryEntry[] _tryStack = new TryEntry[InitialTryStackSize];
     private int _tryTop;
@@ -113,9 +115,72 @@ internal sealed class BytecodeVm
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private void GrowFrames()
+    {
+        var newSize = Math.Min(_frames.Length * 2, MaxFrames);
+        Array.Resize(ref _frames, newSize);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void GrowTryStack()
     {
         Array.Resize(ref _tryStack, _tryStack.Length * 2);
+    }
+
+    private void UnwindTo(int targetFp, int targetSp, int targetTryTop)
+    {
+        if (_sp > _stackHighWater)
+        {
+            _stackHighWater = _sp;
+        }
+
+        if (_fp > targetFp)
+        {
+            Array.Clear(_frames, targetFp, _fp - targetFp);
+            _fp = targetFp;
+        }
+
+        if (_tryTop > targetTryTop)
+        {
+            Array.Clear(_tryStack, targetTryTop, _tryTop - targetTryTop);
+            _tryTop = targetTryTop;
+        }
+
+        _sp = targetSp;
+    }
+
+    private void ClearTopLevelIfEmpty()
+    {
+        if (_fp != 0)
+        {
+            return;
+        }
+
+        if (_sp > _stackHighWater)
+        {
+            _stackHighWater = _sp;
+        }
+
+        if (_stackHighWater > 0)
+        {
+            Array.Clear(_stack, 0, Math.Min(_stackHighWater, _stack.Length));
+            _stackHighWater = 0;
+        }
+
+        if (_stack.Length > InitialStackSize * 4)
+        {
+            _stack = new JsValue[InitialStackSize];
+        }
+
+        if (_frames.Length > InitialFrames * 4)
+        {
+            _frames = new CallFrame[InitialFrames];
+        }
+
+        if (_tryStack.Length > InitialTryStackSize * 2)
+        {
+            _tryStack = new TryEntry[InitialTryStackSize];
+        }
     }
 
     internal string FormatStackTrace(string errorName, string message, int skipFrames = 0)
@@ -178,10 +243,12 @@ internal sealed class BytecodeVm
         }
         catch
         {
-            _fp = entryFp;
-            _sp = savedSp;
-            _tryTop = savedTryTop;
+            UnwindTo(entryFp, savedSp, savedTryTop);
             throw;
+        }
+        finally
+        {
+            ClearTopLevelIfEmpty();
         }
     }
 
@@ -405,14 +472,13 @@ internal sealed class BytecodeVm
             state.SavedStack = null;
             state.SavedCells = null;
             state.SavedTryEntries = null;
-            _fp = entryFp;
-            _sp = savedSp;
-            _tryTop = savedTryTop;
+            UnwindTo(entryFp, savedSp, savedTryTop);
             throw;
         }
         finally
         {
             _activeGenerator = prevGen;
+            ClearTopLevelIfEmpty();
         }
     }
 
@@ -577,9 +643,7 @@ internal sealed class BytecodeVm
                     state.SavedStack = null;
                     state.SavedCells = null;
                     state.SavedTryEntries = null;
-                    _fp = entryFp;
-                    _sp = savedSp;
-                    _tryTop = savedTryTop;
+                    UnwindTo(entryFp, savedSp, savedTryTop);
                     throw new JsException(sentValue);
                 }
             }
@@ -606,14 +670,13 @@ internal sealed class BytecodeVm
             state.SavedStack = null;
             state.SavedCells = null;
             state.SavedTryEntries = null;
-            _fp = entryFp;
-            _sp = savedSp;
-            _tryTop = savedTryTop;
+            UnwindTo(entryFp, savedSp, savedTryTop);
             throw;
         }
         finally
         {
             _activeGenerator = prevGen;
+            ClearTopLevelIfEmpty();
         }
     }
 
@@ -655,10 +718,12 @@ internal sealed class BytecodeVm
         }
         catch
         {
-            _fp = entryFp;
-            _sp = savedSp;
-            _tryTop = savedTryTop;
+            UnwindTo(entryFp, savedSp, savedTryTop);
             throw;
+        }
+        finally
+        {
+            ClearTopLevelIfEmpty();
         }
     }
 
@@ -677,6 +742,11 @@ internal sealed class BytecodeVm
         if (_fp >= MaxFrames)
         {
             throw _runtime.CreateJsException("RangeError", "Maximum call stack size exceeded.");
+        }
+
+        if (_fp >= _frames.Length)
+        {
+            GrowFrames();
         }
 
         if (!skipLocalInit)
@@ -916,7 +986,7 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.LoadGlobalIC:
                         {
-                            var gc = globalCaches[instr.A];
+                            ref var gc = ref globalCaches[instr.A];
                             if (globalEnv.OwnBindingCount > 0 && globalEnv.TryGetOwnBinding(gc.Name, out var lexVal))
                             {
                                 _stack[_sp++] = lexVal;
@@ -928,7 +998,7 @@ internal sealed class BytecodeVm
                             else
                             {
                                 frame.Ip = ip;
-                                _stack[_sp++] = LoadGlobalSlow(gc);
+                                _stack[_sp++] = LoadGlobalSlow(ref gc);
                             }
 
                             break;
@@ -936,7 +1006,7 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.StoreGlobalIC:
                         {
-                            var gc = globalCaches[instr.A];
+                            ref var gc = ref globalCaches[instr.A];
                             var val = _stack[_sp - 1];
                             if (globalEnv.OwnBindingCount > 0 && globalEnv.TrySetOwnBinding(gc.Name, val, _runtime))
                             {
@@ -946,7 +1016,7 @@ internal sealed class BytecodeVm
                             if (!gc.TrySet(globalObj, val))
                             {
                                 frame.Ip = ip;
-                                StoreGlobalSlow(gc, val);
+                                StoreGlobalSlow(ref gc, val);
                             }
 
                             break;
@@ -954,7 +1024,7 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.StoreGlobalICPop:
                         {
-                            var gc = globalCaches[instr.A];
+                            ref var gc = ref globalCaches[instr.A];
                             var val = _stack[--_sp];
                             if (globalEnv.OwnBindingCount > 0 && globalEnv.TrySetOwnBinding(gc.Name, val, _runtime))
                             {
@@ -964,7 +1034,7 @@ internal sealed class BytecodeVm
                             if (!gc.TrySet(globalObj, val))
                             {
                                 frame.Ip = ip;
-                                StoreGlobalSlow(gc, val);
+                                StoreGlobalSlow(ref gc, val);
                             }
 
                             break;
@@ -997,7 +1067,7 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.TypeOfGlobal:
                         {
-                            var gc = globalCaches[instr.A];
+                            ref var gc = ref globalCaches[instr.A];
                             JsValue val;
                             if (globalEnv.OwnBindingCount > 0 && globalEnv.TryGetOwnBinding(gc.Name, out val))
                             {
@@ -1445,7 +1515,7 @@ internal sealed class BytecodeVm
                         // ---------- Properties & Elements ----------
                         case JsOpCode.GetPropIC:
                         {
-                            var cache = getCaches[instr.A];
+                            ref var cache = ref getCaches[instr.A];
                             var target = _stack[_sp - 1];
                             if (target.Kind == JsValueKind.Object && cache.TryGet(target.ObjectValue!, out var fastVal))
                             {
@@ -1454,7 +1524,7 @@ internal sealed class BytecodeVm
                             else
                             {
                                 frame.Ip = ip;
-                                _stack[_sp - 1] = GetPropSlow(target, cache);
+                                _stack[_sp - 1] = GetPropSlow(target, ref cache);
                             }
 
                             break;
@@ -1469,7 +1539,7 @@ internal sealed class BytecodeVm
                             }
                             else
                             {
-                                var cache = getCaches[instr.A];
+                                ref var cache = ref getCaches[instr.A];
                                 if (target.Kind == JsValueKind.Object && cache.TryGet(target.ObjectValue!, out var fastVal))
                                 {
                                     _stack[_sp - 1] = fastVal;
@@ -1477,7 +1547,7 @@ internal sealed class BytecodeVm
                                 else
                                 {
                                     frame.Ip = ip;
-                                    _stack[_sp - 1] = GetPropSlow(target, cache);
+                                    _stack[_sp - 1] = GetPropSlow(target, ref cache);
                                 }
                             }
 
@@ -1488,7 +1558,7 @@ internal sealed class BytecodeVm
                         {
                             var val = _stack[--_sp];
                             var target = _stack[_sp - 1];
-                            var cache = setCaches[instr.A];
+                            ref var cache = ref setCaches[instr.A];
                             if (target.Kind == JsValueKind.Object && cache.TrySet(target.ObjectValue!, val))
                             {
                                 _stack[_sp - 1] = val;
@@ -1496,7 +1566,7 @@ internal sealed class BytecodeVm
                             else
                             {
                                 frame.Ip = ip;
-                                SetPropSlow(target, val, cache);
+                                SetPropSlow(target, val, ref cache);
                                 _stack[_sp - 1] = val;
                             }
 
@@ -1752,7 +1822,7 @@ internal sealed class BytecodeVm
                             var argc = instr.B;
                             var callBase = _sp - 1 - argc;
                             var receiver = _stack[callBase];
-                            var cache = getCaches[instr.A];
+                            ref var cache = ref getCaches[instr.A];
                             JsValue method;
                             if (receiver.Kind == JsValueKind.Object && cache.TryGet(receiver.ObjectValue!, out method))
                             {
@@ -1761,7 +1831,7 @@ internal sealed class BytecodeVm
                             else
                             {
                                 frame.Ip = ip;
-                                method = GetPropSlow(receiver, cache);
+                                method = GetPropSlow(receiver, ref cache);
                             }
 
                             frame.Ip = ip;
@@ -1790,7 +1860,7 @@ internal sealed class BytecodeVm
                                 break;
                             }
 
-                            var cache = getCaches[instr.A];
+                            ref var cache = ref getCaches[instr.A];
                             JsValue method;
                             if (receiver.Kind == JsValueKind.Object && cache.TryGet(receiver.ObjectValue!, out method))
                             {
@@ -1799,7 +1869,7 @@ internal sealed class BytecodeVm
                             else
                             {
                                 frame.Ip = ip;
-                                method = GetPropSlow(receiver, cache);
+                                method = GetPropSlow(receiver, ref cache);
                             }
 
                             if (method.IsNullOrUndefined)
@@ -2167,9 +2237,7 @@ internal sealed class BytecodeVm
                                 asyncGen.DidYield = true;
                                 asyncGen.IsDelegate = false;
                                 asyncGen.YieldedValue = awaited;
-                                _fp = entryFp;
-                                _sp = baseSlot;
-                                _tryTop = frame.TryBase;
+                                UnwindTo(entryFp, baseSlot, frame.TryBase);
                                 return awaited;
                             }
 
@@ -2207,9 +2275,7 @@ internal sealed class BytecodeVm
                                 gen.DidYield = true;
                                 gen.IsDelegate = instr.A != 0;
                                 gen.YieldedValue = yielded;
-                                _fp = entryFp;
-                                _sp = baseSlot;
-                                _tryTop = frame.TryBase;
+                                UnwindTo(entryFp, baseSlot, frame.TryBase);
                                 return yielded;
                             }
                             _stack[_sp++] = yielded;
@@ -2257,7 +2323,7 @@ internal sealed class BytecodeVm
                         {
                             if (instr.A == 0)
                             {
-                                _tryTop--;
+                                _tryStack[--_tryTop] = default;
                             }
                             else
                             {
@@ -2273,6 +2339,7 @@ internal sealed class BytecodeVm
                         case JsOpCode.EndFinally:
                         {
                             var te = _tryStack[--_tryTop];
+                            _tryStack[_tryTop] = default;
                             frame.Ip = ip;
                             switch (te.Pending)
                             {
@@ -2487,13 +2554,14 @@ internal sealed class BytecodeVm
 
         var fn = new JsFunction(
             nested.Name,
-            nested.SourceParams ?? [],
-            nested.SourceBody ?? [],
+            [],
+            [],
             _runtime.GlobalEnvironment,
             _runtime.FunctionPrototype,
             _runtime.ObjectPrototype,
             isArrow: nested.IsArrow,
-            isAsync: nested.IsAsync)
+            isAsync: nested.IsAsync,
+            declaredLength: nested.DeclaredLength)
         {
             CompiledChunk = nested,
             Upvalues = upvalues,
@@ -2503,10 +2571,6 @@ internal sealed class BytecodeVm
         {
             fn.BoundThis = frame.ThisArg;
             fn.SuperClass = frame.SuperClass;
-        }
-        else if (fn.TryGetOwnDescriptor("prototype", out var protoDesc) && protoDesc?.Value.AsObject is { } protoObj)
-        {
-            protoObj.IsPrototypeObject = true;
         }
 
         return fn;
@@ -2530,7 +2594,7 @@ internal sealed class BytecodeVm
                 return te.Handler.FinallyIp;
             }
 
-            _tryTop--;
+            _tryStack[--_tryTop] = default;
             tryCount--;
         }
 
@@ -2550,17 +2614,19 @@ internal sealed class BytecodeVm
                 te.InFinally = true;
                 te.Pending = PendingCompletionKind.Return;
                 te.PendingValue = retVal;
+                if (_sp > _stackHighWater) _stackHighWater = _sp;
                 _sp = frame.BaseSlot + frame.Chunk.LocalCount + te.Handler.StackDepth;
                 frame.Ip = te.Handler.FinallyIp;
                 return false;
             }
 
-            _tryTop--;
+            _tryStack[--_tryTop] = default;
         }
 
         var finalRet = (frame.IsConstruct && retVal.AsObject is null) ? frame.ThisArg : retVal;
         var baseSlot = frame.BaseSlot;
-        _fp--;
+        if (_sp > _stackHighWater) _stackHighWater = _sp;
+        _frames[--_fp] = default;
         _sp = baseSlot;
 
         if (_fp == entryFp)
@@ -2584,11 +2650,12 @@ internal sealed class BytecodeVm
                 if (!te.InCatch && !te.InFinally && te.Handler.CatchIp >= 0)
                 {
                     te.InCatch = true;
+                    if (_sp > _stackHighWater) _stackHighWater = _sp;
                     _sp = frame.BaseSlot + frame.Chunk.LocalCount + te.Handler.StackDepth;
                     var slot = te.Handler.CatchLocalSlot;
                     if (slot >= 0)
                     {
-                        if (frame.Chunk.LocalIsCell[slot])
+                        if (frame.Chunk.HasLocalCells && frame.Chunk.LocalIsCell[slot])
                         {
                             var existing = frame.Cells![slot];
                             if (existing is not null && !existing.Initialized)
@@ -2617,16 +2684,18 @@ internal sealed class BytecodeVm
                     te.InFinally = true;
                     te.Pending = PendingCompletionKind.Throw;
                     te.PendingValue = thrownValue;
+                    if (_sp > _stackHighWater) _stackHighWater = _sp;
                     _sp = frame.BaseSlot + frame.Chunk.LocalCount + te.Handler.StackDepth;
                     frame.Ip = te.Handler.FinallyIp;
                     return true;
                 }
 
-                _tryTop--;
+                _tryStack[--_tryTop] = default;
             }
 
             var unwoundBase = frame.BaseSlot;
-            _fp--;
+            if (_sp > _stackHighWater) _stackHighWater = _sp;
+            _frames[--_fp] = default;
             _sp = unwoundBase;
         }
 
@@ -2636,7 +2705,7 @@ internal sealed class BytecodeVm
     // ---------- Slow Paths ----------
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private JsValue LoadGlobalSlow(GlobalVarCache gc)
+    private JsValue LoadGlobalSlow(ref GlobalVarCache gc)
     {
         if (gc.Name == "undefined")
         {
@@ -2655,7 +2724,7 @@ internal sealed class BytecodeVm
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void StoreGlobalSlow(GlobalVarCache gc, JsValue val)
+    private void StoreGlobalSlow(ref GlobalVarCache gc, JsValue val)
     {
         var globalObj = _runtime.GlobalObject;
         globalObj.SetProperty(gc.Name, val, _runtime);
@@ -2663,7 +2732,7 @@ internal sealed class BytecodeVm
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private JsValue GetPropSlow(JsValue target, PropertyGetCache cache)
+    private JsValue GetPropSlow(JsValue target, ref PropertyGetCache cache)
     {
         if (target.IsNullOrUndefined)
         {
@@ -2680,7 +2749,7 @@ internal sealed class BytecodeVm
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void SetPropSlow(JsValue target, JsValue val, PropertySetCache cache)
+    private void SetPropSlow(JsValue target, JsValue val, ref PropertySetCache cache)
     {
         if (target.AsObject is not { } obj)
         {
@@ -2702,7 +2771,9 @@ internal sealed class BytecodeVm
                 {
                     cache.RecordOverwrite(beforeShapeId, overwriteSlot);
                 }
-                else if (ReferenceEquals(afterShape.Parent, beforeShape) && afterShape.TryGetSlot(cache.Key, out var newSlot))
+                else if (afterShape.SlotCount <= JsShape.MaxFastProperties &&
+                         ReferenceEquals(afterShape.Parent, beforeShape) &&
+                         afterShape.TryGetSlot(cache.Key, out var newSlot))
                 {
                     cache.RecordTransition(beforeShapeId, afterShape, newSlot, protoVersion);
                 }
@@ -2748,11 +2819,12 @@ internal sealed class BytecodeVm
         };
 
         var names = frame.Chunk.LocalNames;
+        var hasCells = frame.Chunk.HasLocalCells;
         for (var i = 0; i < names.Length; i++)
         {
             var name = names[i];
             if (string.IsNullOrEmpty(name)) continue;
-            var val = frame.Chunk.LocalIsCell[i] && frame.Cells is not null && frame.Cells[i] is not null
+            var val = hasCells && frame.Chunk.LocalIsCell[i] && frame.Cells is not null && frame.Cells[i] is not null
                 ? frame.Cells[i].Value
                 : _stack[frame.BaseSlot + i];
             env.DefineLet(name, val);
@@ -2764,13 +2836,14 @@ internal sealed class BytecodeVm
     private void SyncBackFallbackEnvironment(ref CallFrame frame, JsEnvironment env)
     {
         var names = frame.Chunk.LocalNames;
+        var hasCells = frame.Chunk.HasLocalCells;
         for (var i = 0; i < names.Length; i++)
         {
             var name = names[i];
             if (string.IsNullOrEmpty(name)) continue;
             if (env.TryGetOwnBinding(name, out var val))
             {
-                if (frame.Chunk.LocalIsCell[i] && frame.Cells is not null && frame.Cells[i] is not null)
+                if (hasCells && frame.Chunk.LocalIsCell[i] && frame.Cells is not null && frame.Cells[i] is not null)
                 {
                     frame.Cells[i].Value = val;
                 }

@@ -1413,38 +1413,86 @@ internal static class BytecodeCompiler
             PatchLabels();
 
             var localCount = _fn.Locals.Count;
-            var localIsCell = new bool[localCount];
-            var localNames = new string[localCount];
             var hasCells = false;
             for (var i = 0; i < localCount; i++)
             {
-                localIsCell[i] = _fn.Locals[i].IsCaptured;
-                localNames[i] = _fn.Locals[i].Name;
-                if (localIsCell[i])
+                if (_fn.Locals[i].IsCaptured)
                 {
                     hasCells = true;
+                    break;
                 }
             }
 
-            var upvalueDescs = new JsUpvalueDesc[_fn.Upvalues.Count];
-            for (var i = 0; i < _fn.Upvalues.Count; i++)
+            bool[] localIsCell;
+            if (hasCells)
             {
-                upvalueDescs[i] = new JsUpvalueDesc(_fn.Upvalues[i].IsLocal, _fn.Upvalues[i].ParentIndex);
+                localIsCell = new bool[localCount];
+                for (var i = 0; i < localCount; i++)
+                {
+                    localIsCell[i] = _fn.Locals[i].IsCaptured;
+                }
+            }
+            else
+            {
+                localIsCell = [];
+            }
+
+            string[] localNames;
+            if (_fallbackAst.Count > 0 && localCount > 0)
+            {
+                localNames = new string[localCount];
+                for (var i = 0; i < localCount; i++)
+                {
+                    localNames[i] = _fn.Locals[i].Name;
+                }
+            }
+            else
+            {
+                localNames = [];
+            }
+
+            JsUpvalueDesc[] upvalueDescs;
+            if (_fn.Upvalues.Count > 0)
+            {
+                upvalueDescs = new JsUpvalueDesc[_fn.Upvalues.Count];
+                for (var i = 0; i < _fn.Upvalues.Count; i++)
+                {
+                    upvalueDescs[i] = new JsUpvalueDesc(_fn.Upvalues[i].IsLocal, _fn.Upvalues[i].ParentIndex);
+                }
+            }
+            else
+            {
+                upvalueDescs = [];
+            }
+
+            var declaredLength = 0;
+            if (!_fn.IsScript)
+            {
+                foreach (var p in _fn.Parameters)
+                {
+                    if (p.IsRest || p.DefaultValue is not null)
+                    {
+                        break;
+                    }
+
+                    declaredLength++;
+                }
             }
 
             return new JsBytecodeChunk
             {
-                Code = [.. _code],
-                Constants = [.. _constants],
-                FallbackAst = [.. _fallbackAst],
-                Names = [.. _names],
-                NestedChunks = [.. _nestedChunks],
-                ExceptionHandlers = [.. _exceptionHandlers],
-                GetCaches = [.. _getCaches],
-                SetCaches = [.. _setCaches],
-                GlobalCaches = [.. _globalCaches],
+                Code = _code.Count == 0 ? [] : [.. _code],
+                Constants = _constants.Count == 0 ? [] : [.. _constants],
+                FallbackAst = _fallbackAst.Count == 0 ? [] : [.. _fallbackAst],
+                Names = _names.Count == 0 ? [] : [.. _names],
+                NestedChunks = _nestedChunks.Count == 0 ? [] : [.. _nestedChunks],
+                ExceptionHandlers = _exceptionHandlers.Count == 0 ? [] : [.. _exceptionHandlers],
+                GetCaches = _getCaches.Count == 0 ? [] : [.. _getCaches],
+                SetCaches = _setCaches.Count == 0 ? [] : [.. _setCaches],
+                GlobalCaches = _globalCaches.Count == 0 ? [] : [.. _globalCaches],
                 LocalCount = localCount,
                 ParamCount = _fn.ParamCount,
+                DeclaredLength = declaredLength,
                 UpvalueDescs = upvalueDescs,
                 LocalIsCell = localIsCell,
                 LocalNames = localNames,
@@ -1455,8 +1503,6 @@ internal static class BytecodeCompiler
                 IsArrow = _fn.IsArrow,
                 IsScript = _fn.IsScript,
                 Name = _fn.Name,
-                SourceParams = _fn.IsScript ? null : _fn.Parameters,
-                SourceBody = _fn.IsScript ? null : _fn.Body,
                 NeedsArguments = _fn.NeedsArguments || _fallbackAst.Count > 0,
             };
         }
@@ -2167,7 +2213,7 @@ internal static class BytecodeCompiler
                     }
 
                     var handlerIdx = _exceptionHandlers.Count;
-                    _exceptionHandlers.Add(null!);
+                    _exceptionHandlers.Add(default);
 
                     Emit(JsOpCode.PushTry, handlerIdx);
                     var tryStart = CurrentIp;
