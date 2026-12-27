@@ -25,6 +25,7 @@ internal sealed class JsGeneratorState
     public bool Done;
     public bool DidYield;
     public bool IsDelegate;
+    public bool IsAsync { get; init; }
     public JsValue YieldedValue = JsValue.Undefined;
     public JsValue[]? SavedStack;
     public int SavedIp;
@@ -198,18 +199,7 @@ internal sealed class BytecodeVm
 
         if (chunk.IsAsync && !isConstruct)
         {
-            var promise = _runtime.CreatePromise(out var resolve, out var reject);
-            try
-            {
-                var res = InvokeCompiledSync(fn, chunk, effectiveThis, effectiveArgs, isConstruct: false);
-                resolve(res);
-            }
-            catch (JsException ex)
-            {
-                reject(ex.ThrownValue);
-            }
-
-            return promise;
+            return RunAsyncFunction(fn, chunk, effectiveThis, effectiveArgs);
         }
 
         return InvokeCompiledSync(fn, chunk, effectiveThis, effectiveArgs, isConstruct);
@@ -408,6 +398,207 @@ internal sealed class BytecodeVm
             state.SavedCells = null;
             state.SavedTryEntries = null;
             return MakeIterResult(ret, true);
+        }
+        catch
+        {
+            state.Done = true;
+            state.SavedStack = null;
+            state.SavedCells = null;
+            state.SavedTryEntries = null;
+            _fp = entryFp;
+            _sp = savedSp;
+            _tryTop = savedTryTop;
+            throw;
+        }
+        finally
+        {
+            _activeGenerator = prevGen;
+        }
+    }
+
+    private JsValue RunAsyncFunction(JsFunction fn, JsBytecodeChunk chunk, JsValue thisArg, JsValue[] args)
+    {
+        var promise = _runtime.CreatePromise(out var resolve, out var reject);
+        var state = new JsGeneratorState
+        {
+            Function = fn,
+            Chunk = chunk,
+            ThisArg = thisArg,
+            InitialArgs = args,
+            IsAsync = true,
+        };
+        StepAsync(state, JsValue.Undefined, isThrow: false, resolve, reject);
+        return promise;
+    }
+
+    private void StepAsync(JsGeneratorState state, JsValue sentValue, bool isThrow, Action<JsValue> resolve, Action<JsValue> reject)
+    {
+        bool yielded;
+        JsValue result;
+        try
+        {
+            ResumeAsyncStep(state, sentValue, isThrow, out yielded, out result);
+        }
+        catch (JsException ex)
+        {
+            reject(ex.ThrownValue);
+            return;
+        }
+
+        if (!yielded)
+        {
+            resolve(result);
+            return;
+        }
+
+        if (result.AsObject is { } awObj && awObj.GetProperty("then", _runtime) is { IsCallable: true } thenFn)
+        {
+            var settled = false;
+            var onFulfilled = new JsNativeFunction(string.Empty, (_, _, a) =>
+            {
+                if (settled) return JsValue.Undefined;
+                settled = true;
+                StepAsync(state, a.Length > 0 ? a[0] : JsValue.Undefined, isThrow: false, resolve, reject);
+                return JsValue.Undefined;
+            }, _runtime.FunctionPrototype);
+            var onRejected = new JsNativeFunction(string.Empty, (_, _, a) =>
+            {
+                if (settled) return JsValue.Undefined;
+                settled = true;
+                StepAsync(state, a.Length > 0 ? a[0] : JsValue.Undefined, isThrow: true, resolve, reject);
+                return JsValue.Undefined;
+            }, _runtime.FunctionPrototype);
+
+            try
+            {
+                _runtime.Call(thenFn, result, JsValue.FromNativeFunction(onFulfilled), JsValue.FromNativeFunction(onRejected));
+            }
+            catch (JsException ex)
+            {
+                if (!settled)
+                {
+                    settled = true;
+                    StepAsync(state, ex.ThrownValue, isThrow: true, resolve, reject);
+                }
+            }
+        }
+        else
+        {
+            _runtime.EnqueueMicrotask(() => StepAsync(state, result, isThrow: false, resolve, reject));
+        }
+    }
+
+    private void ResumeAsyncStep(JsGeneratorState state, JsValue sentValue, bool isThrow, out bool didSuspend, out JsValue result)
+    {
+        if (state.Done)
+        {
+            didSuspend = false;
+            result = JsValue.Undefined;
+            return;
+        }
+
+        var prevGen = _activeGenerator;
+        var entryFp = _fp;
+        var savedSp = _sp;
+        var savedTryTop = _tryTop;
+        state.DidYield = false;
+        state.IsDelegate = false;
+        state.YieldedValue = JsValue.Undefined;
+        _activeGenerator = state;
+
+        try
+        {
+            var baseSlot = _sp;
+            if (!state.Started)
+            {
+                state.Started = true;
+                var chunk = state.Chunk;
+                EnsureStack(chunk.LocalCount + 32);
+                var copyCount = Math.Min(state.InitialArgs.Length, chunk.ParamCount);
+                for (var i = 0; i < copyCount; i++)
+                {
+                    _stack[baseSlot + i] = state.InitialArgs[i];
+                }
+                for (var i = copyCount; i < chunk.LocalCount; i++)
+                {
+                    _stack[baseSlot + i] = JsValue.Undefined;
+                }
+                _sp = baseSlot + chunk.LocalCount;
+                var rawArgs = (chunk.NeedsArguments || chunk.HasRestParam) ? state.InitialArgs : null;
+                PushFrame(
+                    chunk,
+                    callee: state.Function,
+                    thisArg: state.ThisArg,
+                    superClass: state.Function.SuperClass,
+                    upvalues: state.Function.Upvalues,
+                    rawArgs: rawArgs,
+                    baseSlot: baseSlot,
+                    isConstruct: false,
+                    skipLocalInit: true);
+            }
+            else
+            {
+                var saved = state.SavedStack ?? [];
+                EnsureStack(saved.Length + 32);
+                Array.Copy(saved, 0, _stack, baseSlot, saved.Length);
+                _sp = baseSlot + saved.Length;
+                if (!isThrow)
+                {
+                    _stack[_sp++] = sentValue;
+                }
+
+                PushFrame(
+                    state.Chunk,
+                    callee: state.Function,
+                    thisArg: state.ThisArg,
+                    superClass: state.Function.SuperClass,
+                    upvalues: state.Function.Upvalues,
+                    rawArgs: (state.Chunk.NeedsArguments || state.Chunk.HasRestParam) ? state.InitialArgs : null,
+                    baseSlot: baseSlot,
+                    isConstruct: false,
+                    skipLocalInit: true);
+                _frames[entryFp].Ip = state.SavedIp;
+                _frames[entryFp].Cells = state.SavedCells;
+
+                if (state.SavedTryEntries is { Length: > 0 } savedTries)
+                {
+                    for (var i = 0; i < savedTries.Length; i++)
+                    {
+                        if (_tryTop >= _tryStack.Length) GrowTryStack();
+                        var entry = (TryEntry)savedTries[i];
+                        entry.FrameIndex = entryFp;
+                        _tryStack[_tryTop++] = entry;
+                    }
+                }
+
+                if (isThrow && !HandleThrow(sentValue, entryFp))
+                {
+                    state.Done = true;
+                    state.SavedStack = null;
+                    state.SavedCells = null;
+                    state.SavedTryEntries = null;
+                    _fp = entryFp;
+                    _sp = savedSp;
+                    _tryTop = savedTryTop;
+                    throw new JsException(sentValue);
+                }
+            }
+
+            var ret = RunLoop(entryFp);
+            if (state.DidYield)
+            {
+                state.DidYield = false;
+                didSuspend = true;
+                result = state.YieldedValue;
+                return;
+            }
+
+            state.Done = true;
+            state.SavedStack = null;
+            state.SavedCells = null;
+            state.SavedTryEntries = null;
+            didSuspend = false;
+            result = ret;
         }
         catch
         {
@@ -1950,6 +2141,38 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.Await:
                         {
+                            if (_activeGenerator is { IsAsync: true } asyncGen && _fp - 1 == entryFp)
+                            {
+                                var awaited = _stack[--_sp];
+                                var stackLen = _sp - baseSlot;
+                                var snapshot = new JsValue[stackLen];
+                                Array.Copy(_stack, baseSlot, snapshot, 0, stackLen);
+                                asyncGen.SavedStack = snapshot;
+                                asyncGen.SavedIp = ip;
+                                asyncGen.SavedCells = frame.Cells;
+                                var tryCount = _tryTop - frame.TryBase;
+                                if (tryCount > 0)
+                                {
+                                    var tries = new object[tryCount];
+                                    for (var ti = 0; ti < tryCount; ti++)
+                                    {
+                                        tries[ti] = _tryStack[frame.TryBase + ti];
+                                    }
+                                    asyncGen.SavedTryEntries = tries;
+                                }
+                                else
+                                {
+                                    asyncGen.SavedTryEntries = null;
+                                }
+                                asyncGen.DidYield = true;
+                                asyncGen.IsDelegate = false;
+                                asyncGen.YieldedValue = awaited;
+                                _fp = entryFp;
+                                _sp = baseSlot;
+                                _tryTop = frame.TryBase;
+                                return awaited;
+                            }
+
                             frame.Ip = ip;
                             _stack[_sp - 1] = _runtime.UnwrapPromise(_stack[_sp - 1]);
                             break;
@@ -1959,7 +2182,7 @@ internal sealed class BytecodeVm
                         {
                             var yielded = _stack[--_sp];
                             var gen = _activeGenerator;
-                            if (gen is not null && _fp - 1 == entryFp)
+                            if (gen is { IsAsync: false } && _fp - 1 == entryFp)
                             {
                                 var stackLen = _sp - baseSlot;
                                 var snapshot = new JsValue[stackLen];

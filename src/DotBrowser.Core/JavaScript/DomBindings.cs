@@ -445,6 +445,41 @@ internal sealed class DomBindingContext
         _mutationObservers.Remove(host);
     }
 
+    private static bool NodesAreEqual(DomNode a, DomNode b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.NodeType != b.NodeType) return false;
+
+        switch (a)
+        {
+            case DomElement ea when b is DomElement eb:
+                if (!string.Equals(ea.TagName, eb.TagName, StringComparison.OrdinalIgnoreCase)) return false;
+                if (ea.Attributes.Count != eb.Attributes.Count) return false;
+                foreach (var (k, v) in ea.Attributes)
+                {
+                    if (!eb.Attributes.TryGetValue(k, out var bv) || bv != v) return false;
+                }
+                break;
+            case DomText ta when b is DomText tb:
+                if (ta.Data != tb.Data) return false;
+                break;
+            case DomComment ca when b is DomComment cb:
+                if (ca.Data != cb.Data) return false;
+                break;
+            case DomDocumentType dta when b is DomDocumentType dtb:
+                if (dta.Name != dtb.Name || dta.PublicId != dtb.PublicId || dta.SystemId != dtb.SystemId) return false;
+                break;
+        }
+
+        if (a.ChildNodes.Count != b.ChildNodes.Count) return false;
+        for (var i = 0; i < a.ChildNodes.Count; i++)
+        {
+            if (!NodesAreEqual(a.ChildNodes[i], b.ChildNodes[i])) return false;
+        }
+
+        return true;
+    }
+
     public void NotifyChildListMutation(DomNode target, IReadOnlyList<DomNode>? added = null, IReadOnlyList<DomNode>? removed = null)
     {
         Callbacks.OnDomMutated?.Invoke();
@@ -990,6 +1025,12 @@ internal sealed class DomBindingContext
 
         NodePrototype.DefineMethod("contains", (_, self, args) =>
             JsValue.FromBoolean(self.AsObject?.NativeHost is DomNode n && args.Length > 0 && args[0].AsObject?.NativeHost is DomNode other && n.Contains(other)));
+
+        NodePrototype.DefineMethod("isSameNode", (_, self, args) =>
+            JsValue.FromBoolean(self.AsObject?.NativeHost is DomNode n && args.Length > 0 && args[0].AsObject?.NativeHost is DomNode other && ReferenceEquals(n, other)));
+
+        NodePrototype.DefineMethod("isEqualNode", (_, self, args) =>
+            JsValue.FromBoolean(self.AsObject?.NativeHost is DomNode n && args.Length > 0 && args[0].AsObject?.NativeHost is DomNode other && NodesAreEqual(n, other)));
 
         NodePrototype.DefineMethod("appendChild", (_, self, args) =>
         {
@@ -2542,6 +2583,20 @@ public static class DomBindings
         var elementCtor = MakeDomInterface("HTMLElement", ctx.ElementPrototype);
         win.DefineValue("Element", JsValue.FromNativeFunction(elementCtor), enumerable: false);
         win.DefineValue("HTMLElement", JsValue.FromNativeFunction(elementCtor), enumerable: false);
+        foreach (var iface in new[]
+        {
+            "HTMLScriptElement", "HTMLLinkElement", "HTMLStyleElement", "HTMLDivElement",
+            "HTMLSpanElement", "HTMLAnchorElement", "HTMLButtonElement", "HTMLInputElement",
+            "HTMLTextAreaElement", "HTMLSelectElement", "HTMLOptionElement", "HTMLFormElement",
+            "HTMLImageElement", "HTMLIFrameElement", "HTMLCanvasElement", "HTMLVideoElement",
+            "HTMLAudioElement", "HTMLMediaElement", "HTMLTableElement", "HTMLTableRowElement",
+            "HTMLTableCellElement", "HTMLHeadElement", "HTMLBodyElement", "HTMLHtmlElement",
+            "HTMLTemplateElement", "SVGElement",
+        })
+        {
+            win.DefineValue(iface, JsValue.FromNativeFunction(MakeDomInterface(iface, ctx.ElementPrototype)), enumerable: false);
+        }
+        win.DefineValue("ShadowRoot", JsValue.FromNativeFunction(MakeDomInterface("ShadowRoot", ctx.NodePrototype)), enumerable: false);
         win.DefineValue("SVGElement", JsValue.FromNativeFunction(elementCtor), enumerable: false);
 
         var docCtor = MakeDomInterface("Document", ctx.DocumentPrototype);
@@ -2578,13 +2633,6 @@ public static class DomBindings
         win.DefineValue("InputEvent", JsValue.FromNativeFunction(eventCtor), enumerable: false);
         win.DefineValue("UIEvent", JsValue.FromNativeFunction(eventCtor), enumerable: false);
         win.DefineValue("MessageEvent", JsValue.FromNativeFunction(eventCtor), enumerable: false);
-        var domExCtor = new JsNativeFunction("DOMException", (rt, _, args) =>
-        {
-            var msg = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
-            var name = args.Length > 1 ? rt.ToJsString(args[1]) : "Error";
-            return rt.CreateError(name, msg);
-        }, runtime.FunctionPrototype);
-        win.DefineValue("DOMException", JsValue.FromNativeFunction(domExCtor), enumerable: false);
 
         var cssStyleSheetCtor = new JsNativeFunction("CSSStyleSheet", (_, _, _) =>
             JsValue.FromObject(ctx.CreateConstructedStyleSheet()), runtime.FunctionPrototype);

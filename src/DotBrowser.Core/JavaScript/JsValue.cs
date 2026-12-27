@@ -229,7 +229,7 @@ public class JsObject
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryGetOwnDescriptor(string key, out JsPropertyDescriptor? desc)
+    internal virtual bool TryGetOwnDescriptor(string key, out JsPropertyDescriptor? desc)
     {
         var shape = _shape;
         if (shape is not null)
@@ -480,7 +480,7 @@ public class JsObject
         return true;
     }
 
-    public void DefineProperty(string key, JsPropertyDescriptor descriptor)
+    public virtual void DefineProperty(string key, JsPropertyDescriptor descriptor)
     {
         if (!descriptor.IsAccessor && descriptor.Writable && descriptor.Enumerable && descriptor.Configurable)
         {
@@ -671,6 +671,7 @@ public class JsObject
 public sealed class JsArray : JsObject
 {
     public List<JsValue> Items { get; }
+    private bool _lengthWritable = true;
 
     public int Length => Items.Count;
 
@@ -718,6 +719,11 @@ public sealed class JsArray : JsObject
 
         if (TryParseArrayIndex(key, out var idx))
         {
+            if (base.TryGetOwnDescriptor(key, out var ownDesc) && ownDesc is { IsAccessor: true })
+            {
+                return base.GetProperty(key, runtime, receiver ?? JsValue.FromArray(this));
+            }
+
             return idx < Items.Count ? Items[idx] : JsValue.Undefined;
         }
 
@@ -728,6 +734,16 @@ public sealed class JsArray : JsObject
     {
         if (key == "length")
         {
+            if (!_lengthWritable)
+            {
+                if (runtime is not null)
+                {
+                    throw runtime.CreateJsException("TypeError", "Cannot assign to read only property 'length' of object '[object Array]'");
+                }
+
+                return;
+            }
+
             var newLen = (int)Math.Max(0, Math.Truncate(value.ToNumber()));
             if (newLen < Items.Count)
             {
@@ -746,6 +762,22 @@ public sealed class JsArray : JsObject
 
         if (TryParseArrayIndex(key, out var idx))
         {
+            if (base.TryGetOwnDescriptor(key, out var ownDesc) && ownDesc is { IsAccessor: true })
+            {
+                base.SetProperty(key, value, runtime, receiver ?? JsValue.FromArray(this));
+                return;
+            }
+
+            if (idx >= Items.Count && !_lengthWritable)
+            {
+                if (runtime is not null)
+                {
+                    throw runtime.CreateJsException("TypeError", "Cannot assign to read only property 'length' of object '[object Array]'");
+                }
+
+                return;
+            }
+
             while (Items.Count <= idx)
             {
                 Items.Add(JsValue.Undefined);
@@ -756,6 +788,126 @@ public sealed class JsArray : JsObject
         }
 
         base.SetProperty(key, value, runtime, receiver ?? JsValue.FromArray(this));
+    }
+
+    public override void DefineProperty(string key, JsPropertyDescriptor descriptor)
+    {
+        if (key == "length")
+        {
+            if (!descriptor.IsAccessor)
+            {
+                var num = descriptor.Value.ToNumber();
+                if (!double.IsNaN(num))
+                {
+                    var newLen = (int)Math.Max(0, Math.Truncate(num));
+                    if (newLen < Items.Count)
+                    {
+                        Items.RemoveRange(newLen, Items.Count - newLen);
+                    }
+                    else
+                    {
+                        while (Items.Count < newLen)
+                        {
+                            Items.Add(JsValue.Undefined);
+                        }
+                    }
+                }
+
+                _lengthWritable = descriptor.Writable;
+            }
+
+            return;
+        }
+
+        if (TryParseArrayIndex(key, out var idx))
+        {
+            while (Items.Count <= idx)
+            {
+                Items.Add(JsValue.Undefined);
+            }
+
+            if (descriptor.IsAccessor)
+            {
+                base.DefineProperty(key, descriptor);
+            }
+            else
+            {
+                Items[idx] = descriptor.Value;
+                if (base.TryGetOwnDescriptor(key, out _))
+                {
+                    base.DeleteProperty(key);
+                }
+            }
+
+            return;
+        }
+
+        base.DefineProperty(key, descriptor);
+    }
+
+    internal override bool TryGetOwnDescriptor(string key, out JsPropertyDescriptor? desc)
+    {
+        if (key == "length")
+        {
+            desc = new JsPropertyDescriptor
+            {
+                Value = JsValue.FromNumber(Items.Count),
+                Writable = _lengthWritable,
+                Enumerable = false,
+                Configurable = false,
+            };
+            return true;
+        }
+
+        if (TryParseArrayIndex(key, out var idx))
+        {
+            if (base.TryGetOwnDescriptor(key, out desc))
+            {
+                return true;
+            }
+
+            if (idx < Items.Count)
+            {
+                desc = new JsPropertyDescriptor
+                {
+                    Value = Items[idx],
+                    Writable = true,
+                    Enumerable = true,
+                    Configurable = true,
+                };
+                return true;
+            }
+
+            desc = null;
+            return false;
+        }
+
+        return base.TryGetOwnDescriptor(key, out desc);
+    }
+
+    public override IEnumerable<string> OwnAllKeys()
+    {
+        for (var i = 0; i < Items.Count; i++)
+        {
+            yield return i.ToString(CultureInfo.InvariantCulture);
+        }
+
+        yield return "length";
+
+        foreach (var key in base.OwnAllKeys())
+        {
+            if (key == "length")
+            {
+                continue;
+            }
+
+            if (TryParseArrayIndex(key, out var idx) && idx < Items.Count)
+            {
+                continue;
+            }
+
+            yield return key;
+        }
     }
 
     public override bool HasOwnProperty(string key)

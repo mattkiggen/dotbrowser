@@ -142,6 +142,12 @@ internal sealed class JsLexer
     private readonly Stack<int> _templateBraceDepths = new();
     private int _braceDepth;
 
+    // Track paren/brace context for regex literal vs division disambiguation
+    private readonly Stack<bool> _parenIsControlHeader = new();
+    private bool _lastRParenWasControlHeader;
+    private readonly Stack<bool> _braceIsBlock = new();
+    private bool _lastRBraceWasBlock;
+
     private JsTokenKind _prevTokenKind = JsTokenKind.Semicolon;
 
     public JsLexer(string source)
@@ -156,6 +162,26 @@ internal sealed class JsLexer
         {
             var tok = NextToken();
             tokens.Add(tok);
+            if (tok.Kind == JsTokenKind.LParen)
+            {
+                _parenIsControlHeader.Push(_prevTokenKind is JsTokenKind.If or JsTokenKind.For or JsTokenKind.While);
+            }
+            else if (tok.Kind == JsTokenKind.RParen)
+            {
+                _lastRParenWasControlHeader = _parenIsControlHeader.Count > 0 && _parenIsControlHeader.Pop();
+            }
+            else if (tok.Kind == JsTokenKind.LBrace)
+            {
+                var isBlock = _prevTokenKind is JsTokenKind.Eof or JsTokenKind.Semicolon or JsTokenKind.LBrace
+                    or JsTokenKind.RBrace or JsTokenKind.Else or JsTokenKind.Try or JsTokenKind.Finally
+                    or JsTokenKind.Do or JsTokenKind.Arrow or JsTokenKind.RParen;
+                _braceIsBlock.Push(isBlock);
+            }
+            else if (tok.Kind == JsTokenKind.RBrace)
+            {
+                _lastRBraceWasBlock = _braceIsBlock.Count > 0 && _braceIsBlock.Pop();
+            }
+
             _prevTokenKind = tok.Kind;
             if (tok.Kind == JsTokenKind.Eof)
             {
@@ -274,10 +300,12 @@ internal sealed class JsLexer
 
     private bool CanStartRegex() => _prevTokenKind switch
     {
+        JsTokenKind.RParen => _lastRParenWasControlHeader,
+        JsTokenKind.RBrace => _lastRBraceWasBlock,
         JsTokenKind.Identifier or JsTokenKind.Number or JsTokenKind.String or
         JsTokenKind.Regex or JsTokenKind.TemplateNoSub or JsTokenKind.TemplateTail or
         JsTokenKind.True or JsTokenKind.False or JsTokenKind.Null or JsTokenKind.This or
-        JsTokenKind.RParen or JsTokenKind.RBracket or JsTokenKind.RBrace or
+        JsTokenKind.RBracket or
         JsTokenKind.PlusPlus or JsTokenKind.MinusMinus => false,
         _ => true,
     };
@@ -494,7 +522,7 @@ internal sealed class JsLexer
         }
 
         return int.TryParse(hex.ToString(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code)
-            ? char.ConvertFromUtf32(code)
+            ? ((char)code).ToString()
             : hex.ToString();
     }
 
@@ -514,9 +542,13 @@ internal sealed class JsLexer
                 Advance();
             }
 
-            return int.TryParse(hex.ToString(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var cp)
-                ? char.ConvertFromUtf32(cp)
-                : string.Empty;
+            if (int.TryParse(hex.ToString(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var cp))
+            {
+                if (cp >= 0 && cp <= 0xFFFF) return ((char)cp).ToString();
+                if (cp > 0xFFFF && cp <= 0x10FFFF) return char.ConvertFromUtf32(cp);
+            }
+
+            return string.Empty;
         }
 
         return ReadHexEscape(4);

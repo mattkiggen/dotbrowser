@@ -943,4 +943,273 @@ public class SpaSupportTests
         var infRt = new JsRuntime(maxSteps: 1000) { UseBytecodeVm = true };
         Assert.ThrowsAny<Exception>(() => infRt.Evaluate("while (true) {}"));
     }
+
+    [Fact]
+    public void Lexer_SupportsUtf16SurrogateEscapesAndRegexAfterControlHeaders()
+    {
+        var rt = new JsRuntime();
+
+        var res = rt.Evaluate("""
+            const lone = "\uD800";
+            const pair = "\uD83D\uDE00";
+            const astral = "\u{1F600}";
+            const braceSurrogate = "\u{D800}";
+            const fromCp = String.fromCodePoint(0xD800, 0x1F600);
+
+            let forHit = 0;
+            for (let n = 0; n < 2; n++) /^ *-+: *$/.test(" ---: ") && forHit++;
+
+            let ifHit = false;
+            if (true) ifHit = /abc/.test("abc");
+
+            let ifHeaderRegex = false;
+            if (true) /abc/.test("abc") && (ifHeaderRegex = true);
+
+            let blockRegex = false;
+            if (true) { let x = 1; } /abc/.test("abc") && (blockRegex = true);
+
+            const div1 = (10 + 2) / 3;
+            const div2 = ((x) => x)(12) / 4;
+
+            JSON.stringify({
+                loneCode: lone.charCodeAt(0),
+                pairEq: pair === astral,
+                braceSurrCode: braceSurrogate.charCodeAt(0),
+                fromCpLen: fromCp.length,
+                forHit,
+                ifHit,
+                ifHeaderRegex,
+                blockRegex,
+                div1,
+                div2,
+            });
+            """);
+
+        Assert.Equal("{\"loneCode\":55296,\"pairEq\":true,\"braceSurrCode\":55296,\"fromCpLen\":3,\"forHit\":2,\"ifHit\":true,\"ifHeaderRegex\":true,\"blockRegex\":true,\"div1\":4,\"div2\":3}", res.ToJsString());
+    }
+
+    [Fact]
+    public void NumberToExponential_AndXhrOverrideMimeType_Work()
+    {
+        var rt = new JsRuntime();
+
+        var res = rt.Evaluate("""
+            let rangeErr = "";
+            try { (1).toExponential(Infinity); } catch (e) { rangeErr = e.name; }
+            JSON.stringify({
+                a: (12345).toExponential(3),
+                b: (-69e-12).toExponential(4),
+                c: (25).toExponential(0),
+                d: (1).toExponential(),
+                inf: (Infinity).toExponential(Infinity),
+                rangeErr,
+                xhrMime: typeof new XMLHttpRequest().overrideMimeType,
+                numVal: (42).valueOf(),
+            });
+            """);
+
+        Assert.Equal("{\"a\":\"1.235e+4\",\"b\":\"-6.9000e-11\",\"c\":\"3e+1\",\"d\":\"1e+0\",\"inf\":\"Infinity\",\"rangeErr\":\"RangeError\",\"xhrMime\":\"function\",\"numVal\":42}", res.ToJsString());
+    }
+
+    [Fact]
+    public void PrimitiveWrappers_ThisValidation_IsRegExpAndCodePointAt_Work()
+    {
+        var rt = new JsRuntime();
+
+        var res = rt.Evaluate("""
+            function errName(fn) {
+                try { fn(); return "NO_THROW"; } catch (e) { return e.name; }
+            }
+            const r = /./;
+            r[Symbol.match] = false;
+            const boxedStr = new String("abc");
+            const boxedNum = new Number(42);
+            const boxedBool = new Boolean(false);
+
+            JSON.stringify({
+                strToStrObj: errName(() => String.prototype.toString.call({})),
+                strValOfObj: errName(() => String.prototype.valueOf.call({})),
+                strToStrPrim: String.prototype.toString.call("hi"),
+                strToStrProto: String.prototype.toString.call(String.prototype),
+                boxedStrVal: boxedStr.toString(),
+                boxedStrLen: boxedStr.length,
+                boxedStrIdx: boxedStr[1],
+                numValOfObj: errName(() => Number.prototype.valueOf.call({})),
+                boxedNumExp: boxedNum.toExponential(1),
+                boolValOfObj: errName(() => Boolean.prototype.valueOf.call({})),
+                boxedBoolVal: boxedBool.valueOf(),
+                boxedBoolStr: boxedBool.toString(),
+                endsWithRegExp: errName(() => "/./".endsWith(/./)),
+                endsWithNonRegExp: "/./".endsWith(r),
+                loneCodePoint: "\uD800".codePointAt(0),
+            });
+            """);
+
+        Assert.Equal(
+            "{\"strToStrObj\":\"TypeError\",\"strValOfObj\":\"TypeError\",\"strToStrPrim\":\"hi\",\"strToStrProto\":\"\",\"boxedStrVal\":\"abc\",\"boxedStrLen\":3,\"boxedStrIdx\":\"b\",\"numValOfObj\":\"TypeError\",\"boxedNumExp\":\"4.2e+1\",\"boolValOfObj\":\"TypeError\",\"boxedBoolVal\":false,\"boxedBoolStr\":\"false\",\"endsWithRegExp\":\"TypeError\",\"endsWithNonRegExp\":true,\"loneCodePoint\":55296}",
+            res.ToJsString());
+    }
+
+    [Fact]
+    public void DomException_ObjectBoxing_StringIterator_AndArrayDescriptors_Work()
+    {
+        using var ctx = new BrowserContext();
+        var page = ctx.NewPage();
+        var res = page.Evaluate("""
+            const de = new DOMException("m", "DataCloneError");
+            const a = new Array(2);
+            Object.defineProperty(a, 0, { value: "x", writable: true, enumerable: true, configurable: true });
+            const d0 = Object.getOwnPropertyDescriptor(a, "0");
+            const dLen = Object.getOwnPropertyDescriptor(a, "length");
+
+            JSON.stringify({
+                domExFn: typeof DOMException,
+                domExProto: typeof DOMException.prototype,
+                domExCode: de.code,
+                domExInst: de instanceof DOMException && de instanceof Error,
+                objStrLen: Object("abc").length,
+                objStrIdx: Object("abc")[1],
+                objStrInst: Object("abc") instanceof String,
+                objNum: Object(42).valueOf(),
+                objBool: Object(false).valueOf(),
+                objKeysStr: Object.keys("hi").join(","),
+                arrFromStr: Array.from("ab").join(","),
+                spreadSurrogate: [..."a\uD83D\uDE00b"].length,
+                arrDefVal: a[0],
+                arrDesc0: d0 && d0.value,
+                arrDescLen: dLen && dLen.value,
+            });
+            """);
+
+        Assert.Equal(
+            "{\"domExFn\":\"function\",\"domExProto\":\"object\",\"domExCode\":25,\"domExInst\":true,\"objStrLen\":3,\"objStrIdx\":\"b\",\"objStrInst\":true,\"objNum\":42,\"objBool\":false,\"objKeysStr\":\"0,1\",\"arrFromStr\":\"a,b\",\"spreadSurrogate\":3,\"arrDefVal\":\"x\",\"arrDesc0\":\"x\",\"arrDescLen\":2}",
+            res.ToJsString());
+    }
+
+    [Fact]
+    public async Task NodeIsEqualNodeAndIsSameNode_AndCryptoGetRandomValuesArrayBufferView_Work()
+    {
+        using var ctx = new BrowserContext();
+        var page = ctx.NewPage();
+        await page.SetContentAsync("<!DOCTYPE html><html><body><div id='a' class='x'>hi</div><div id='b' class='x'>diff</div></body></html>");
+
+        var res = page.Evaluate("""
+            const a = document.getElementById('a');
+            const aClone = a.cloneNode(true);
+            const b = document.getElementById('b');
+
+            const u8 = new Uint8Array(16);
+            crypto.getRandomValues(u8);
+
+            const ab = new ArrayBuffer(16);
+            const viewBytes = new Uint8Array(ab);
+            const fakeView = { buffer: ab, byteOffset: 4, byteLength: 8 };
+            const ret = crypto.getRandomValues(fakeView);
+            const headZero = viewBytes[0] === 0 && viewBytes[1] === 0 && viewBytes[2] === 0 && viewBytes[3] === 0;
+            const tailZero = viewBytes[12] === 0 && viewBytes[13] === 0 && viewBytes[14] === 0 && viewBytes[15] === 0;
+
+            const polyU8 = { buffer: {}, length: 8, BYTES_PER_ELEMENT: 1 };
+            const polyU8Ret = crypto.getRandomValues(polyU8);
+            let polyU8Ok = polyU8Ret === polyU8;
+            for (let i = 0; i < 8; i++) {
+                if (typeof polyU8[i] !== 'number' || !Number.isFinite(polyU8[i]) || polyU8[i] < 0 || polyU8[i] > 255) polyU8Ok = false;
+            }
+
+            const polyU32 = { buffer: {}, length: 4, BYTES_PER_ELEMENT: 4 };
+            const polyU32Ret = crypto.getRandomValues(polyU32);
+            let polyU32Ok = polyU32Ret === polyU32;
+            for (let i = 0; i < 4; i++) {
+                if (typeof polyU32[i] !== 'number' || !Number.isFinite(polyU32[i]) || polyU32[i] < 0 || polyU32[i] > 4294967295) polyU32Ok = false;
+            }
+
+            let nonViewErr = '';
+            try { crypto.getRandomValues({}); } catch (e) { nonViewErr = e.name; }
+
+            JSON.stringify({
+                eqClone: a.isEqualNode(aClone),
+                sameClone: a.isSameNode(aClone),
+                sameSelf: a.isSameNode(a),
+                eqDiff: a.isEqualNode(b),
+                eqNull: a.isEqualNode(null),
+                u8Len: u8.length,
+                retSame: ret === fakeView,
+                headZero,
+                tailZero,
+                polyU8Ok,
+                polyU32Ok,
+                nonViewErr,
+            });
+            """);
+
+        Assert.Equal(
+            "{\"eqClone\":true,\"sameClone\":false,\"sameSelf\":true,\"eqDiff\":false,\"eqNull\":false,\"u8Len\":16,\"retSame\":true,\"headZero\":true,\"tailZero\":true,\"polyU8Ok\":true,\"polyU32Ok\":true,\"nonViewErr\":\"TypeError\"}",
+            res.ToJsString());
+    }
+
+    [Fact]
+    public void AsyncAwait_SuspendsOnPendingPromise_HandlesTryCatchFinallyAndNestedAsync()
+    {
+        var rt = new JsRuntime { UseBytecodeVm = true };
+        rt.Evaluate("""
+            globalThis.__events = [];
+            let resolveOuter;
+            const pending = new Promise(r => { resolveOuter = r; });
+
+            async function waitManual() {
+                globalThis.__events.push('before');
+                const v = await pending;
+                globalThis.__events.push('after:' + v);
+                return v;
+            }
+
+            async function inner() {
+                await new Promise(r => setTimeout(r, 5));
+                return 'inner-ok';
+            }
+
+            async function outer() {
+                const a = await inner();
+                const thenableVal = await { then(ok) { setTimeout(() => ok(99), 5); } };
+                let caught = '';
+                let ranFinally = false;
+                try {
+                    await new Promise((_, rej) => setTimeout(() => rej('boom'), 5));
+                } catch (e) {
+                    caught = String(e);
+                } finally {
+                    ranFinally = true;
+                }
+                const manualVal = await waitManual();
+                globalThis.__result = JSON.stringify({ a, thenableVal, caught, ranFinally, manualVal });
+            }
+
+            outer();
+            globalThis.__syncDone = globalThis.__events.includes('after:hello');
+            setTimeout(() => resolveOuter('hello'), 10);
+            """);
+
+        Assert.Equal("false", rt.Evaluate("String(globalThis.__syncDone)").ToJsString());
+        rt.DrainMicrotasksAndTimers();
+        Assert.Equal(
+            "{\"a\":\"inner-ok\",\"thenableVal\":99,\"caught\":\"boom\",\"ranFinally\":true,\"manualVal\":\"hello\"}",
+            rt.Evaluate("globalThis.__result").ToJsString());
+        Assert.Equal("before,after:hello", rt.Evaluate("globalThis.__events.join(',')").ToJsString());
+    }
+
+    [Fact]
+    public void DomElementInterfaces_AreRegisteredOnWindow()
+    {
+        using var ctx = new BrowserContext();
+        var page = ctx.NewPage();
+        var res = page.Evaluate("""
+            JSON.stringify({
+                scriptInst: document.createElement('script') instanceof HTMLScriptElement,
+                linkInst: document.createElement('link') instanceof HTMLLinkElement,
+                svgType: typeof SVGElement,
+                shadowType: typeof ShadowRoot,
+            });
+            """);
+
+        Assert.Equal("{\"scriptInst\":true,\"linkInst\":true,\"svgType\":\"function\",\"shadowType\":\"function\"}", res.ToJsString());
+    }
 }

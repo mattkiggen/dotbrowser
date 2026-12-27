@@ -414,6 +414,7 @@ public sealed class JsRuntime
     public JsObject AbortSignalPrototype { get; }
 
     internal JsSymbol SymbolIterator { get; private set; } = null!;
+    internal JsSymbol? SymbolMatch { get; private set; }
     private readonly Dictionary<string, JsObject> _blobObjectUrls = new(StringComparer.Ordinal);
     private readonly List<JsObject> _performanceEntries = [];
 
@@ -2679,9 +2680,17 @@ public sealed class JsRuntime
         if (value.IsString && value.StringValue is { } s)
         {
             var chars = new List<JsValue>(s.Length);
-            foreach (var ch in s)
+            for (var i = 0; i < s.Length; i++)
             {
-                chars.Add(JsValue.FromString(ch.ToString()));
+                if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                {
+                    chars.Add(JsValue.FromString(s.Substring(i, 2)));
+                    i++;
+                }
+                else
+                {
+                    chars.Add(JsValue.FromString(s[i].ToString()));
+                }
             }
 
             return chars;
@@ -3256,11 +3265,31 @@ public sealed class JsRuntime
 
         ObjectPrototype.DefineMethod("valueOf", (_, self, _) => self);
 
-        var objCtor = new JsNativeFunction("Object", (_, _, args) =>
+        var objCtor = new JsNativeFunction("Object", (rt, _, args) =>
         {
-            if (args.Length > 0 && args[0].AsObject is not null)
+            if (args.Length > 0)
             {
-                return args[0];
+                var arg = args[0];
+                if (arg.AsObject is not null)
+                {
+                    return arg;
+                }
+                if (arg.IsString)
+                {
+                    return JsValue.FromObject(rt.CreateBoxedString(arg.StringValue!));
+                }
+                if (arg.IsNumber)
+                {
+                    return JsValue.FromObject(new JsObject(rt.NumberPrototype) { ClassName = "Number", NativeHost = arg.NumberValue });
+                }
+                if (arg.IsBoolean)
+                {
+                    return JsValue.FromObject(new JsObject(rt.BooleanPrototype) { ClassName = "Boolean", NativeHost = arg.BooleanValue });
+                }
+                if (arg.IsSymbol && arg.SymbolValue is { } sym)
+                {
+                    return JsValue.FromObject(new JsObject(rt.SymbolPrototype) { ClassName = "Symbol", NativeHost = sym });
+                }
             }
 
             return JsValue.FromObject(new JsObject(ObjectPrototype));
@@ -3272,11 +3301,21 @@ public sealed class JsRuntime
         objCtor.DefineMethod("keys", (_, _, args) =>
         {
             var arr = new JsArray(ArrayPrototype);
-            if (args.Length > 0 && args[0].AsObject is { } o)
+            if (args.Length > 0)
             {
-                foreach (var k in o.OwnEnumerableKeys())
+                if (args[0].AsObject is { } o)
                 {
-                    arr.Items.Add(JsValue.FromString(k));
+                    foreach (var k in o.OwnEnumerableKeys())
+                    {
+                        arr.Items.Add(JsValue.FromString(k));
+                    }
+                }
+                else if (args[0].IsString && args[0].StringValue is { } strKeyVal)
+                {
+                    for (var i = 0; i < strKeyVal.Length; i++)
+                    {
+                        arr.Items.Add(JsValue.FromString(i.ToString(CultureInfo.InvariantCulture)));
+                    }
                 }
             }
 
@@ -4153,10 +4192,74 @@ public sealed class JsRuntime
         GlobalObject.DefineValue("Array", JsValue.FromNativeFunction(arrCtor), enumerable: false);
     }
 
+    private string ThisStringValue(JsValue self, string methodName)
+    {
+        if (self.IsString) return self.StringValue!;
+        if (self.AsObject is { } obj)
+        {
+            if (obj.NativeHost is string boxed) return boxed;
+            if (ReferenceEquals(obj, StringPrototype)) return string.Empty;
+        }
+        throw CreateJsException("TypeError", $"String.prototype.{methodName} requires that 'this' be a String");
+    }
+
+    private double ThisNumberValue(JsValue self, string methodName)
+    {
+        if (self.IsNumber) return self.NumberValue;
+        if (self.AsObject is { } obj)
+        {
+            if (obj.NativeHost is double boxed) return boxed;
+            if (ReferenceEquals(obj, NumberPrototype)) return 0.0;
+        }
+        throw CreateJsException("TypeError", $"Number.prototype.{methodName} requires that 'this' be a Number");
+    }
+
+    private bool ThisBooleanValue(JsValue self, string methodName)
+    {
+        if (self.IsBoolean) return self.BooleanValue;
+        if (self.AsObject is { } obj)
+        {
+            if (obj.NativeHost is bool boxed) return boxed;
+            if (ReferenceEquals(obj, BooleanPrototype)) return false;
+        }
+        throw CreateJsException("TypeError", $"Boolean.prototype.{methodName} requires that 'this' be a Boolean");
+    }
+
+    private bool IsRegExp(JsValue value)
+    {
+        if (value.AsObject is not { } obj) return false;
+        if (SymbolMatch is not null)
+        {
+            var matcher = obj.GetProperty(SymbolMatch.PropertyKey, this);
+            if (!matcher.IsUndefined) return matcher.ToBoolean();
+        }
+        return obj.NativeHost is JsRegExpHost;
+    }
+
+    private JsObject CreateBoxedString(string s, JsObject? target = null)
+    {
+        var inst = target ?? new JsObject(StringPrototype);
+        inst.ClassName = "String";
+        inst.NativeHost = s;
+        inst.DefineValue("length", JsValue.FromNumber(s.Length), writable: false, enumerable: false, configurable: false);
+        for (var i = 0; i < s.Length; i++)
+        {
+            inst.DefineValue(i.ToString(CultureInfo.InvariantCulture), JsValue.FromString(s[i].ToString()), writable: false, enumerable: true, configurable: false);
+        }
+        return inst;
+    }
+
     private void RegisterStringBuiltins()
     {
-        var strCtor = new JsNativeFunction("String", (rt, _, args) =>
-            JsValue.FromString(args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty), FunctionPrototype);
+        var strCtor = new JsNativeFunction("String", (rt, self, args) =>
+        {
+            var s = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
+            if (self.AsObject is { } inst && ReferenceEquals(inst.Prototype, StringPrototype) && !ReferenceEquals(inst, StringPrototype) && inst.NativeHost is null)
+            {
+                return JsValue.FromObject(rt.CreateBoxedString(s, inst));
+            }
+            return JsValue.FromString(s);
+        }, FunctionPrototype);
         strCtor.DefineValue("prototype", JsValue.FromObject(StringPrototype), writable: false, enumerable: false, configurable: false);
         StringPrototype.DefineValue("constructor", JsValue.FromNativeFunction(strCtor), writable: true, enumerable: false, configurable: true);
 
@@ -4167,10 +4270,20 @@ public sealed class JsRuntime
             return JsValue.FromString(new string(chars));
         });
 
-        strCtor.DefineMethod("fromCodePoint", (_, _, args) =>
+        strCtor.DefineMethod("fromCodePoint", (rt, _, args) =>
         {
             var sb = new StringBuilder();
-            foreach (var a in args) sb.Append(char.ConvertFromUtf32(a.ToInt32()));
+            foreach (var a in args)
+            {
+                var n = a.ToNumber();
+                if (!double.IsFinite(n) || Math.Truncate(n) != n || n < 0 || n > 0x10FFFF)
+                {
+                    throw rt.CreateJsException("RangeError", $"Invalid code point {n}");
+                }
+
+                var cp = (int)n;
+                sb.Append(cp <= 0xFFFF ? ((char)cp).ToString() : char.ConvertFromUtf32(cp));
+            }
             return JsValue.FromString(sb.ToString());
         });
 
@@ -4221,7 +4334,11 @@ public sealed class JsRuntime
         {
             var s = rt.ToJsString(self);
             var idx = args.Length > 0 ? args[0].ToInt32() : 0;
-            return idx >= 0 && idx < s.Length ? JsValue.FromNumber(char.ConvertToUtf32(s, idx)) : JsValue.Undefined;
+            if (idx < 0 || idx >= s.Length) return JsValue.Undefined;
+            var cp = char.IsHighSurrogate(s[idx]) && idx + 1 < s.Length && char.IsLowSurrogate(s[idx + 1])
+                ? char.ConvertToUtf32(s[idx], s[idx + 1])
+                : s[idx];
+            return JsValue.FromNumber(cp);
         });
 
         StringPrototype.DefineMethod("at", (rt, self, args) =>
@@ -4256,6 +4373,10 @@ public sealed class JsRuntime
         StringPrototype.DefineMethod("includes", (rt, self, args) =>
         {
             var s = rt.ToJsString(self);
+            if (args.Length > 0 && rt.IsRegExp(args[0]))
+            {
+                throw rt.CreateJsException("TypeError", "First argument to String.prototype.includes must not be a regular expression");
+            }
             var search = args.Length > 0 ? rt.ToJsString(args[0]) : "undefined";
             var pos = args.Length > 1 ? Math.Clamp(args[1].ToInt32(), 0, s.Length) : 0;
             return JsValue.FromBoolean(s.IndexOf(search, pos, StringComparison.Ordinal) >= 0);
@@ -4264,6 +4385,10 @@ public sealed class JsRuntime
         StringPrototype.DefineMethod("startsWith", (rt, self, args) =>
         {
             var s = rt.ToJsString(self);
+            if (args.Length > 0 && rt.IsRegExp(args[0]))
+            {
+                throw rt.CreateJsException("TypeError", "First argument to String.prototype.startsWith must not be a regular expression");
+            }
             var search = args.Length > 0 ? rt.ToJsString(args[0]) : "undefined";
             var pos = args.Length > 1 ? Math.Clamp(args[1].ToInt32(), 0, s.Length) : 0;
             return JsValue.FromBoolean(s.AsSpan(pos).StartsWith(search, StringComparison.Ordinal));
@@ -4272,6 +4397,10 @@ public sealed class JsRuntime
         StringPrototype.DefineMethod("endsWith", (rt, self, args) =>
         {
             var s = rt.ToJsString(self);
+            if (args.Length > 0 && rt.IsRegExp(args[0]))
+            {
+                throw rt.CreateJsException("TypeError", "First argument to String.prototype.endsWith must not be a regular expression");
+            }
             var search = args.Length > 0 ? rt.ToJsString(args[0]) : "undefined";
             var end = args.Length > 1 && !args[1].IsUndefined ? Math.Clamp(args[1].ToInt32(), 0, s.Length) : s.Length;
             return JsValue.FromBoolean(s.AsSpan(0, end).EndsWith(search, StringComparison.Ordinal));
@@ -4427,8 +4556,8 @@ public sealed class JsRuntime
             return JsValue.FromString(sb.ToString());
         });
 
-        StringPrototype.DefineMethod("toString", (rt, self, _) => JsValue.FromString(rt.ToJsString(self)));
-        StringPrototype.DefineMethod("valueOf", (rt, self, _) => JsValue.FromString(rt.ToJsString(self)));
+        StringPrototype.DefineMethod("toString", (rt, self, _) => JsValue.FromString(rt.ThisStringValue(self, "toString")));
+        StringPrototype.DefineMethod("valueOf", (rt, self, _) => JsValue.FromString(rt.ThisStringValue(self, "valueOf")));
 
         GlobalObject.DefineValue("String", JsValue.FromNativeFunction(strCtor), enumerable: false);
     }
@@ -4562,8 +4691,17 @@ public sealed class JsRuntime
 
     private void RegisterNumberBuiltins()
     {
-        var numCtor = new JsNativeFunction("Number", (_, _, args) =>
-            JsValue.FromNumber(args.Length > 0 ? args[0].ToNumber() : 0.0), FunctionPrototype);
+        var numCtor = new JsNativeFunction("Number", (_, self, args) =>
+        {
+            var n = args.Length > 0 ? args[0].ToNumber() : 0.0;
+            if (self.AsObject is { } inst && ReferenceEquals(inst.Prototype, NumberPrototype) && !ReferenceEquals(inst, NumberPrototype) && inst.NativeHost is null)
+            {
+                inst.ClassName = "Number";
+                inst.NativeHost = n;
+                return JsValue.FromObject(inst);
+            }
+            return JsValue.FromNumber(n);
+        }, FunctionPrototype);
         numCtor.DefineValue("prototype", JsValue.FromObject(NumberPrototype), writable: false, enumerable: false, configurable: false);
         NumberPrototype.DefineValue("constructor", JsValue.FromNativeFunction(numCtor), writable: true, enumerable: false, configurable: true);
 
@@ -4583,25 +4721,143 @@ public sealed class JsRuntime
         numCtor.DefineMethod("parseInt", ParseIntBuiltin);
         numCtor.DefineMethod("parseFloat", ParseFloatBuiltin);
 
-        NumberPrototype.DefineMethod("toFixed", (_, self, args) =>
+        NumberPrototype.DefineMethod("toFixed", (rt, self, args) =>
         {
-            var d = self.ToNumber();
+            var d = rt.ThisNumberValue(self, "toFixed");
             var digits = args.Length > 0 ? Math.Clamp(args[0].ToInt32(), 0, 20) : 0;
             if (double.IsNaN(d) || double.IsInfinity(d)) return JsValue.FromString(JsValue.FormatNumber(d));
             return JsValue.FromString(d.ToString($"F{digits}", CultureInfo.InvariantCulture));
         });
 
-        NumberPrototype.DefineMethod("toPrecision", (_, self, args) =>
+        NumberPrototype.DefineMethod("toPrecision", (rt, self, args) =>
         {
-            var d = self.ToNumber();
+            var d = rt.ThisNumberValue(self, "toPrecision");
             if (args.Length == 0 || args[0].IsUndefined) return JsValue.FromString(JsValue.FormatNumber(d));
             var p = Math.Clamp(args[0].ToInt32(), 1, 21);
             return JsValue.FromString(d.ToString($"G{p}", CultureInfo.InvariantCulture));
         });
 
-        NumberPrototype.DefineMethod("toString", (_, self, args) =>
+        NumberPrototype.DefineMethod("toExponential", (rt, self, args) =>
         {
-            var d = self.ToNumber();
+            var d = rt.ThisNumberValue(self, "toExponential");
+            if (double.IsNaN(d) || double.IsInfinity(d))
+            {
+                return JsValue.FromString(JsValue.FormatNumber(d));
+            }
+
+            if (args.Length == 0 || args[0].IsUndefined)
+            {
+                var rawAuto = d.ToString("e15", CultureInfo.InvariantCulture);
+                var eAuto = rawAuto.IndexOf('e');
+                var mAuto = rawAuto[..eAuto];
+                var expAuto = int.Parse(rawAuto[(eAuto + 1)..], CultureInfo.InvariantCulture);
+                if (mAuto.Contains('.'))
+                {
+                    mAuto = mAuto.TrimEnd('0').TrimEnd('.');
+                }
+
+                return JsValue.FromString($"{mAuto}e{(expAuto >= 0 ? "+" : string.Empty)}{expAuto.ToString(CultureInfo.InvariantCulture)}");
+            }
+
+            var raw = args[0].ToNumber();
+            if (double.IsInfinity(raw) || raw < 0 || raw > 100)
+            {
+                throw rt.CreateJsException("RangeError", "toExponential() argument must be between 0 and 100");
+            }
+
+            var digits = double.IsNaN(raw) ? 0 : (int)Math.Truncate(raw);
+            if (d == 0.0)
+            {
+                var zeroMantissa = digits > 0 ? "0." + new string('0', digits) : "0";
+                return JsValue.FromString($"{zeroMantissa}e+0");
+            }
+
+            var sign = d < 0 ? "-" : string.Empty;
+            var abs = Math.Abs(d);
+            // Parse shortest exact round-trip decimal digits to avoid IEEE-754 division drift
+            // (e.g. 12345 / 10000 = 1.23449999999999993) and round-half-away-from-zero per ES spec.
+            var g = abs.ToString("G17", CultureInfo.InvariantCulture);
+            var ePos = g.IndexOfAny(['e', 'E']);
+            var mantPart = ePos >= 0 ? g[..ePos] : g;
+            var exp = ePos >= 0 ? int.Parse(g[(ePos + 1)..], CultureInfo.InvariantCulture) : 0;
+
+            var dotPos = mantPart.IndexOf('.');
+            int intLen;
+            string sig;
+            if (dotPos >= 0)
+            {
+                intLen = dotPos;
+                sig = string.Concat(mantPart.AsSpan(0, dotPos), mantPart.AsSpan(dotPos + 1));
+            }
+            else
+            {
+                intLen = mantPart.Length;
+                sig = mantPart;
+            }
+
+            var nz = 0;
+            while (nz < sig.Length && sig[nz] == '0')
+            {
+                nz++;
+                intLen--;
+            }
+
+            if (nz >= sig.Length)
+            {
+                sig = "0";
+                exp = 0;
+            }
+            else
+            {
+                sig = sig[nz..];
+                exp += intLen - 1;
+            }
+
+            var totalDigits = digits + 1;
+            if (sig.Length > totalDigits)
+            {
+                var buf = sig[..totalDigits].ToCharArray();
+                if (sig[totalDigits] >= '5')
+                {
+                    var carry = true;
+                    for (var i = totalDigits - 1; i >= 0 && carry; i--)
+                    {
+                        if (buf[i] == '9')
+                        {
+                            buf[i] = '0';
+                        }
+                        else
+                        {
+                            buf[i] = (char)(buf[i] + 1);
+                            carry = false;
+                        }
+                    }
+
+                    if (carry)
+                    {
+                        buf[0] = '1';
+                        for (var i = 1; i < buf.Length; i++) buf[i] = '0';
+                        exp++;
+                    }
+                }
+
+                sig = new string(buf);
+            }
+            else if (sig.Length < totalDigits)
+            {
+                sig = sig.PadRight(totalDigits, '0');
+            }
+
+            var mantissa = digits == 0 ? sig : $"{sig[0]}.{sig[1..]}";
+            return JsValue.FromString($"{sign}{mantissa}e{(exp >= 0 ? "+" : string.Empty)}{exp.ToString(CultureInfo.InvariantCulture)}");
+        });
+
+        NumberPrototype.DefineMethod("valueOf", (rt, self, _) => JsValue.FromNumber(rt.ThisNumberValue(self, "valueOf")));
+        NumberPrototype.DefineMethod("toLocaleString", (rt, self, _) => JsValue.FromString(JsValue.FormatNumber(rt.ThisNumberValue(self, "toLocaleString"))));
+
+        NumberPrototype.DefineMethod("toString", (rt, self, args) =>
+        {
+            var d = rt.ThisNumberValue(self, "toString");
             var radix = args.Length > 0 && !args[0].IsUndefined ? args[0].ToInt32() : 10;
             if (radix == 10 || double.IsNaN(d) || double.IsInfinity(d))
             {
@@ -4616,7 +4872,6 @@ public sealed class JsRuntime
             return JsValue.FromString(FormatIntRadix((long)Math.Truncate(d), radix));
         });
 
-        NumberPrototype.DefineMethod("valueOf", (_, self, _) => JsValue.FromNumber(self.ToNumber()));
         GlobalObject.DefineValue("Number", JsValue.FromNativeFunction(numCtor), enumerable: false);
     }
 
@@ -4639,11 +4894,21 @@ public sealed class JsRuntime
 
     private void RegisterBooleanBuiltins()
     {
-        var boolCtor = new JsNativeFunction("Boolean", (_, _, args) =>
-            JsValue.FromBoolean(args.Length > 0 && args[0].ToBoolean()), FunctionPrototype);
+        var boolCtor = new JsNativeFunction("Boolean", (_, self, args) =>
+        {
+            var b = args.Length > 0 && args[0].ToBoolean();
+            if (self.AsObject is { } inst && ReferenceEquals(inst.Prototype, BooleanPrototype) && !ReferenceEquals(inst, BooleanPrototype) && inst.NativeHost is null)
+            {
+                inst.ClassName = "Boolean";
+                inst.NativeHost = b;
+                return JsValue.FromObject(inst);
+            }
+            return JsValue.FromBoolean(b);
+        }, FunctionPrototype);
         boolCtor.DefineValue("prototype", JsValue.FromObject(BooleanPrototype), writable: false, enumerable: false, configurable: false);
-        BooleanPrototype.DefineMethod("toString", (_, self, _) => JsValue.FromString(self.ToBoolean() ? "true" : "false"));
-        BooleanPrototype.DefineMethod("valueOf", (_, self, _) => JsValue.FromBoolean(self.ToBoolean()));
+        BooleanPrototype.DefineValue("constructor", JsValue.FromNativeFunction(boolCtor), writable: true, enumerable: false, configurable: true);
+        BooleanPrototype.DefineMethod("toString", (rt, self, _) => JsValue.FromString(rt.ThisBooleanValue(self, "toString") ? "true" : "false"));
+        BooleanPrototype.DefineMethod("valueOf", (rt, self, _) => JsValue.FromBoolean(rt.ThisBooleanValue(self, "valueOf")));
         GlobalObject.DefineValue("Boolean", JsValue.FromNativeFunction(boolCtor), enumerable: false);
     }
 
@@ -6290,12 +6555,54 @@ public sealed class JsRuntime
         });
 
         SymbolIterator = MakeSymbol("Symbol.iterator");
+        StringPrototype.DefineMethod(SymbolIterator.PropertyKey, (rt, self, _) =>
+        {
+            var s = rt.ToJsString(self);
+            var pos = 0;
+            var iter = new JsObject(ObjectPrototype) { ClassName = "String Iterator" };
+            iter.DefineMethod("next", (_, _, _) =>
+            {
+                var res = new JsObject(ObjectPrototype);
+                if (pos >= s.Length)
+                {
+                    res.DefineValue("value", JsValue.Undefined);
+                    res.DefineValue("done", JsValue.True);
+                    return JsValue.FromObject(res);
+                }
+
+                string ch;
+                if (char.IsHighSurrogate(s[pos]) && pos + 1 < s.Length && char.IsLowSurrogate(s[pos + 1]))
+                {
+                    ch = s.Substring(pos, 2);
+                    pos += 2;
+                }
+                else
+                {
+                    ch = s[pos].ToString();
+                    pos++;
+                }
+
+                res.DefineValue("value", JsValue.FromString(ch));
+                res.DefineValue("done", JsValue.False);
+                return JsValue.FromObject(res);
+            });
+            iter.DefineMethod(SymbolIterator.PropertyKey, (_, itSelf, _) => itSelf);
+            return JsValue.FromObject(iter);
+        });
         symCtor.DefineValue("iterator", JsValue.FromSymbol(SymbolIterator), writable: false);
         symCtor.DefineValue("asyncIterator", JsValue.FromSymbol(MakeSymbol("Symbol.asyncIterator")), writable: false);
         symCtor.DefineValue("toStringTag", JsValue.FromSymbol(MakeSymbol("Symbol.toStringTag")), writable: false);
         symCtor.DefineValue("hasInstance", JsValue.FromSymbol(MakeSymbol("Symbol.hasInstance")), writable: false);
         symCtor.DefineValue("toPrimitive", JsValue.FromSymbol(MakeSymbol("Symbol.toPrimitive")), writable: false);
         symCtor.DefineValue("species", JsValue.FromSymbol(MakeSymbol("Symbol.species")), writable: false);
+        SymbolMatch = MakeSymbol("Symbol.match");
+        symCtor.DefineValue("match", JsValue.FromSymbol(SymbolMatch), writable: false);
+        symCtor.DefineValue("matchAll", JsValue.FromSymbol(MakeSymbol("Symbol.matchAll")), writable: false);
+        symCtor.DefineValue("replace", JsValue.FromSymbol(MakeSymbol("Symbol.replace")), writable: false);
+        symCtor.DefineValue("search", JsValue.FromSymbol(MakeSymbol("Symbol.search")), writable: false);
+        symCtor.DefineValue("split", JsValue.FromSymbol(MakeSymbol("Symbol.split")), writable: false);
+        symCtor.DefineValue("isConcatSpreadable", JsValue.FromSymbol(MakeSymbol("Symbol.isConcatSpreadable")), writable: false);
+        symCtor.DefineValue("unscopables", JsValue.FromSymbol(MakeSymbol("Symbol.unscopables")), writable: false);
         GlobalObject.DefineValue("Symbol", JsValue.FromNativeFunction(symCtor), enumerable: false);
 
         // Proxy
@@ -7219,6 +7526,8 @@ public sealed class JsRuntime
             return JsValue.Undefined;
         });
 
+        xhrProto.DefineMethod("overrideMimeType", (_, _, _) => JsValue.Undefined);
+
         xhrProto.DefineMethod("getResponseHeader", (rt, self, args) =>
         {
             if (self.AsObject?.NativeHost is JsXhrState s && args.Length > 0 &&
@@ -7305,9 +7614,6 @@ public sealed class JsRuntime
                     s.ResponseUrl = resp.Url;
                     s.ResponseHeaders = new Dictionary<string, string>(resp.Headers, StringComparer.OrdinalIgnoreCase);
                     s.ReadyState = 4;
-                    FireXhrEvent(rt, self, s, "readystatechange");
-                    FireXhrEvent(rt, self, s, "load");
-                    FireXhrEvent(rt, self, s, "loadend");
                 }
                 catch
                 {
@@ -7316,7 +7622,12 @@ public sealed class JsRuntime
                     FireXhrEvent(rt, self, s, "readystatechange");
                     FireXhrEvent(rt, self, s, "error");
                     FireXhrEvent(rt, self, s, "loadend");
+                    return;
                 }
+
+                FireXhrEvent(rt, self, s, "readystatechange");
+                FireXhrEvent(rt, self, s, "load");
+                FireXhrEvent(rt, self, s, "loadend");
             }
 
             if (s.Async) rt.EnqueueMicrotask(Perform);
@@ -7345,14 +7656,74 @@ public sealed class JsRuntime
         cryptoObj.DefineMethod("randomUUID", (_, _, _) => JsValue.FromString(Guid.NewGuid().ToString("D")));
         cryptoObj.DefineMethod("getRandomValues", (rt, _, args) =>
         {
-            if (args.Length == 0 || args[0].ObjectValue is not JsTypedArray ta)
-                throw rt.CreateJsException("TypeError", "crypto.getRandomValues requires a TypedArray");
-            if (ta.ByteLength > 0)
+            if (args.Length == 0)
             {
-                RandomNumberGenerator.Fill(ta.Buffer.Data.AsSpan(ta.ByteOffset, ta.ByteLength));
+                throw rt.CreateJsException("TypeError", "crypto.getRandomValues requires a TypedArray");
             }
 
-            return args[0];
+            if (args[0].ObjectValue is JsTypedArray ta)
+            {
+                if (ta.ByteLength > 0)
+                {
+                    RandomNumberGenerator.Fill(ta.Buffer.Data.AsSpan(ta.ByteOffset, ta.ByteLength));
+                }
+
+                return args[0];
+            }
+
+            if (args[0].AsObject is { } viewObj)
+            {
+                var bufVal = viewObj.GetProperty("buffer", rt);
+                if (bufVal.ObjectValue is JsArrayBuffer ab)
+                {
+                    var rawOffset = viewObj.GetProperty("byteOffset", rt);
+                    var byteOffset = rawOffset.IsUndefined ? 0 : Math.Clamp(rawOffset.ToInt32(), 0, ab.Data.Length);
+                    var rawLength = viewObj.GetProperty("byteLength", rt);
+                    var maxLen = ab.Data.Length - byteOffset;
+                    var byteLength = rawLength.IsUndefined ? maxLen : Math.Clamp(rawLength.ToInt32(), 0, maxLen);
+                    if (byteLength > 0)
+                    {
+                        RandomNumberGenerator.Fill(ab.Data.AsSpan(byteOffset, byteLength));
+                    }
+
+                    return args[0];
+                }
+
+                if (bufVal.AsObject is not null)
+                {
+                    var lenVal = viewObj.GetProperty("length", rt);
+                    if (lenVal.IsNumber && double.IsFinite(lenVal.NumberValue) && lenVal.NumberValue >= 0)
+                    {
+                        var len = (int)Math.Truncate(lenVal.NumberValue);
+                        var bpeVal = viewObj.GetProperty("BYTES_PER_ELEMENT", rt);
+                        var bpe = bpeVal.IsNumber && bpeVal.NumberValue is 1 or 2 or 4 ? (int)bpeVal.NumberValue : 1;
+                        if (len * (long)bpe > 65536)
+                        {
+                            throw rt.CreateJsException("DOMException", "The ArrayBufferView's byte length exceeds the number of bytes of entropy available via this API (65536).");
+                        }
+
+                        if (len > 0)
+                        {
+                            var bytes = new byte[len * bpe];
+                            RandomNumberGenerator.Fill(bytes);
+                            for (var i = 0; i < len; i++)
+                            {
+                                double val = bpe switch
+                                {
+                                    2 => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(i * 2, 2)),
+                                    4 => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(i * 4, 4)),
+                                    _ => bytes[i],
+                                };
+                                viewObj.SetProperty(i.ToString(CultureInfo.InvariantCulture), JsValue.FromNumber(val), rt);
+                            }
+                        }
+
+                        return args[0];
+                    }
+                }
+            }
+
+            throw rt.CreateJsException("TypeError", "crypto.getRandomValues requires a TypedArray");
         });
         var subtleObj = new JsObject(ObjectPrototype) { ClassName = "SubtleCrypto" };
         subtleObj.DefineMethod("digest", (rt, _, args) =>
