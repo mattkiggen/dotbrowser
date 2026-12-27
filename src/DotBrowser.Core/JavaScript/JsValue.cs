@@ -39,6 +39,7 @@ public sealed class JsHostCallbacks
     public Action? OnReload { get; set; }
     public Action<int>? OnHistoryGo { get; set; }
     public Func<string, string, Dictionary<string, string>?, string?, JsFetchResponse>? FetchSync { get; set; }
+    public Func<string, string, IReadOnlyDictionary<string, string>?, string?, Task<JsFetchResponse>>? FetchAsync { get; set; }
     public Func<object, (double X, double Y, double Width, double Height)>? GetBoundingClientRect { get; set; }
     public Func<(int Width, int Height)>? GetViewportSize { get; set; }
     public Func<string>? GetUrl { get; set; }
@@ -183,6 +184,24 @@ public class JsObject
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => _shape;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetFastLayout(out string[] keys, out JsValue[] slots)
+    {
+        var shape = _shape;
+        if (shape is not null)
+        {
+            keys = shape.RawKeys;
+            slots = _slots!;
+            return true;
+        }
+
+        keys = [];
+        slots = [];
+        return false;
+    }
+
+    internal Dictionary<string, JsPropertyDescriptor>? RawDictionary => _dict;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal JsValue FastGetSlot(int slot) => _slots![slot];
@@ -755,13 +774,45 @@ public sealed class JsArray : JsObject
         ClassName = "Array";
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryParseArrayIndex(string key, out int index)
     {
-        if (key.Length > 0 && key[0] >= '0' && key[0] <= '9' &&
-            int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out index) &&
-            index >= 0 &&
-            index.ToString(CultureInfo.InvariantCulture) == key)
+        var len = key.Length;
+        if (len == 0 || len > 10)
         {
+            index = -1;
+            return false;
+        }
+
+        var c0 = key[0];
+        if (c0 == '0')
+        {
+            index = len == 1 ? 0 : -1;
+            return len == 1;
+        }
+
+        if ((uint)(c0 - '1') > 8)
+        {
+            index = -1;
+            return false;
+        }
+
+        long acc = c0 - '0';
+        for (var i = 1; i < len; i++)
+        {
+            var c = key[i];
+            if ((uint)(c - '0') > 9)
+            {
+                index = -1;
+                return false;
+            }
+
+            acc = acc * 10 + (c - '0');
+        }
+
+        if (acc <= int.MaxValue)
+        {
+            index = (int)acc;
             return true;
         }
 
@@ -948,7 +999,7 @@ public sealed class JsArray : JsObject
     {
         for (var i = 0; i < Items.Count; i++)
         {
-            yield return i.ToString(CultureInfo.InvariantCulture);
+            yield return JsValue.FormatInt(i);
         }
 
         yield return "length";
@@ -1008,7 +1059,7 @@ public sealed class JsArray : JsObject
     {
         for (var i = 0; i < Items.Count; i++)
         {
-            yield return i.ToString(CultureInfo.InvariantCulture);
+            yield return JsValue.FormatInt(i);
         }
 
         foreach (var key in base.OwnEnumerableKeys())
@@ -1610,7 +1661,7 @@ public sealed class JsTypedArray : JsObject
     {
         for (var i = 0; i < Length; i++)
         {
-            yield return i.ToString(CultureInfo.InvariantCulture);
+            yield return JsValue.FormatInt(i);
         }
 
         foreach (var k in base.OwnEnumerableKeys())
@@ -1622,123 +1673,270 @@ public sealed class JsTypedArray : JsObject
 
 public readonly struct JsValue : IEquatable<JsValue>
 {
-    public JsValueKind Kind { get; }
-    public bool BooleanValue { get; }
-    public double NumberValue { get; }
-    public string? StringValue { get; }
-    public JsObject? ObjectValue { get; }
+    private const int SmallIntCacheSize = 1024;
+    private static readonly string[] SmallIntStrings = CreateSmallIntStrings();
 
-    public static readonly JsValue Undefined = new(JsValueKind.Undefined, false, double.NaN, null, null);
-    public static readonly JsValue Null = new(JsValueKind.Null, false, 0, null, null);
-    public static readonly JsValue True = new(JsValueKind.Boolean, true, 1, null, null);
-    public static readonly JsValue False = new(JsValueKind.Boolean, false, 0, null, null);
-    public static readonly JsValue Zero = new(JsValueKind.Number, false, 0, null, null);
-    public static readonly JsValue One = new(JsValueKind.Number, false, 1, null, null);
-    public static readonly JsValue NaN = new(JsValueKind.Number, false, double.NaN, null, null);
-    public static readonly JsValue EmptyString = new(JsValueKind.String, false, 0, string.Empty, null);
+    private static readonly object NullSentinel = new();
+    private static readonly object TrueSentinel = new();
+    private static readonly object FalseSentinel = new();
+    private static readonly object NumberSentinel = new();
 
-    private JsValue(JsValueKind kind, bool boolVal, double numVal, string? strVal, JsObject? objVal)
+    // Exact 16-byte layout on 64-bit: 8-byte managed ref + 8-byte IEEE 754 double.
+    // _ref == null encodes Undefined (so default(JsValue) == JsValue.Undefined!).
+    // Sentinels encode Null, True, False, and Number; strings and JsObject subclasses
+    // store their instance directly with zero extra tag byte or padding.
+    private readonly object? _ref;
+    private readonly double _number;
+
+    public static readonly JsValue Undefined = default;
+    public static readonly JsValue Null = new(NullSentinel, 0);
+    public static readonly JsValue True = new(TrueSentinel, 1);
+    public static readonly JsValue False = new(FalseSentinel, 0);
+    public static readonly JsValue Zero = new(NumberSentinel, 0);
+    public static readonly JsValue One = new(NumberSentinel, 1);
+    public static readonly JsValue NaN = new(NumberSentinel, double.NaN);
+    public static readonly JsValue EmptyString = new(string.Empty, 0);
+
+    private static string[] CreateSmallIntStrings()
     {
-        Kind = kind;
-        BooleanValue = boolVal;
-        NumberValue = numVal;
-        StringValue = strVal;
-        ObjectValue = objVal;
+        var arr = new string[SmallIntCacheSize];
+        for (var i = 0; i < arr.Length; i++)
+        {
+            arr[i] = i.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return arr;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static string FormatInt(int value) =>
+        (uint)value < SmallIntCacheSize ? SmallIntStrings[value] : value.ToString(CultureInfo.InvariantCulture);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private JsValue(object? refVal, double numVal)
+    {
+        _ref = refVal;
+        _number = numVal;
+    }
+
+    public JsValueKind Kind
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            var r = _ref;
+            if (r is null) return JsValueKind.Undefined;
+            if (ReferenceEquals(r, NumberSentinel)) return JsValueKind.Number;
+            if (r is string) return JsValueKind.String;
+            if (ReferenceEquals(r, NullSentinel)) return JsValueKind.Null;
+            if (ReferenceEquals(r, TrueSentinel) || ReferenceEquals(r, FalseSentinel)) return JsValueKind.Boolean;
+            if (r is JsArray) return JsValueKind.Array;
+            if (r is JsFunction) return JsValueKind.Function;
+            if (r is JsNativeFunction) return JsValueKind.NativeFunction;
+            if (r is JsSymbol) return JsValueKind.Symbol;
+            return JsValueKind.Object;
+        }
+    }
+
+    public bool BooleanValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ReferenceEquals(_ref, TrueSentinel);
+    }
+
+    public double NumberValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ReferenceEquals(_ref, NumberSentinel)
+            ? _number
+            : (_ref is null ? double.NaN : (ReferenceEquals(_ref, TrueSentinel) ? 1.0 : 0.0));
+    }
+
+    public string? StringValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref as string;
+    }
+
+    public JsObject? ObjectValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref as JsObject;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static JsValue FromBoolean(bool value) => value ? True : False;
 
-    public static JsValue FromNumber(double value) => new(JsValueKind.Number, false, value, null, null);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static JsValue FromNumber(double value) => new(NumberSentinel, value);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static JsValue FromString(string? value) =>
-        value is null ? Null : (value.Length == 0 ? EmptyString : new JsValue(JsValueKind.String, false, 0, value, null));
+        value is null ? Null : (value.Length == 0 ? EmptyString : new JsValue(value, 0));
 
-    public static JsValue FromObject(JsObject? obj)
-    {
-        if (obj is null)
-        {
-            return Null;
-        }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static JsValue FromObject(JsObject? obj) =>
+        obj is null ? Null : new JsValue(obj, 0);
 
-        if (obj is JsArray arr)
-        {
-            return FromArray(arr);
-        }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static JsValue FromSymbol(JsSymbol sym) => new(sym, 0);
 
-        if (obj is JsFunction fn)
-        {
-            return FromFunction(fn);
-        }
-
-        if (obj is JsNativeFunction nfn)
-        {
-            return FromNativeFunction(nfn);
-        }
-
-        if (obj is JsSymbol sym)
-        {
-            return FromSymbol(sym);
-        }
-
-        return new JsValue(JsValueKind.Object, false, 0, null, obj);
-    }
-
-    public static JsValue FromSymbol(JsSymbol sym) =>
-        new(JsValueKind.Symbol, false, 0, null, sym);
-
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static JsValue FromArray(JsArray? arr) =>
-        arr is null ? Null : new JsValue(JsValueKind.Array, false, 0, null, arr);
+        arr is null ? Null : new JsValue(arr, 0);
 
-    public static JsValue FromFunction(JsFunction fn) =>
-        new(JsValueKind.Function, false, 0, null, fn);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static JsValue FromFunction(JsFunction fn) => new(fn, 0);
 
-    public static JsValue FromNativeFunction(JsNativeFunction fn) =>
-        new(JsValueKind.NativeFunction, false, 0, null, fn);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static JsValue FromNativeFunction(JsNativeFunction fn) => new(fn, 0);
 
     public static JsValue FromNative(string name, JsNativeCallback cb, JsObject? functionPrototype = null) =>
         FromNativeFunction(new JsNativeFunction(name, cb, functionPrototype));
 
-    public bool IsUndefined => Kind == JsValueKind.Undefined;
-    public bool IsNull => Kind == JsValueKind.Null;
-    public bool IsNullOrUndefined => Kind is JsValueKind.Undefined or JsValueKind.Null;
-    public bool IsBoolean => Kind == JsValueKind.Boolean;
-    public bool IsNumber => Kind == JsValueKind.Number;
-    public bool IsString => Kind == JsValueKind.String;
-    public bool IsObject => Kind == JsValueKind.Object;
-    public bool IsArray => Kind == JsValueKind.Array;
-    public bool IsSymbol => Kind == JsValueKind.Symbol;
-    public bool IsFunction => Kind is JsValueKind.Function or JsValueKind.NativeFunction;
-    public bool IsCallable => IsFunction || (ObjectValue is JsProxy p && FromObject(p.Target).IsCallable);
-    public bool IsPrimitive => Kind is JsValueKind.Undefined or JsValueKind.Null or JsValueKind.Boolean or JsValueKind.Number or JsValueKind.String or JsValueKind.Symbol;
+    public bool IsUndefined
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is null;
+    }
 
-    public JsArray? ArrayValue => ObjectValue as JsArray;
-    public JsFunction? FunctionValue => ObjectValue as JsFunction;
-    public JsNativeFunction? NativeFunctionValue => ObjectValue as JsNativeFunction;
-    public JsSymbol? SymbolValue => ObjectValue as JsSymbol;
-    public JsObject? AsObject => Kind == JsValueKind.Symbol ? null : ObjectValue;
+    public bool IsNull
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ReferenceEquals(_ref, NullSentinel);
+    }
+
+    public bool IsNullOrUndefined
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is null || ReferenceEquals(_ref, NullSentinel);
+    }
+
+    public bool IsBoolean
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ReferenceEquals(_ref, TrueSentinel) || ReferenceEquals(_ref, FalseSentinel);
+    }
+
+    public bool IsNumber
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ReferenceEquals(_ref, NumberSentinel);
+    }
+
+    public bool IsString
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is string;
+    }
+
+    public bool IsObject
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is JsObject and not (JsArray or JsFunction or JsNativeFunction or JsSymbol);
+    }
+
+    public bool IsArray
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is JsArray;
+    }
+
+    public bool IsSymbol
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is JsSymbol;
+    }
+
+    public bool IsFunction
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is JsFunction or JsNativeFunction;
+    }
+
+    public bool IsCallable
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => IsFunction || (_ref is JsProxy p && FromObject(p.Target).IsCallable);
+    }
+
+    public bool IsPrimitive
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is not JsObject || _ref is JsSymbol;
+    }
+
+    public JsArray? ArrayValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref as JsArray;
+    }
+
+    public JsFunction? FunctionValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref as JsFunction;
+    }
+
+    public JsNativeFunction? NativeFunctionValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref as JsNativeFunction;
+    }
+
+    public JsSymbol? SymbolValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref as JsSymbol;
+    }
+
+    public JsObject? AsObject
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _ref is JsObject obj && obj is not JsSymbol ? obj : null;
+    }
 
     public string ToPropertyKey() =>
-        Kind == JsValueKind.Symbol && ObjectValue is JsSymbol sym ? sym.PropertyKey : ToJsString();
+        _ref is JsSymbol sym ? sym.PropertyKey : ToJsString();
 
-    public bool ToBoolean() => Kind switch
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool ToBoolean()
     {
-        JsValueKind.Undefined or JsValueKind.Null => false,
-        JsValueKind.Boolean => BooleanValue,
-        JsValueKind.Number => !double.IsNaN(NumberValue) && NumberValue != 0.0,
-        JsValueKind.String => !string.IsNullOrEmpty(StringValue),
-        _ => true,
-    };
+        var r = _ref;
+        if (r is null || ReferenceEquals(r, NullSentinel) || ReferenceEquals(r, FalseSentinel))
+        {
+            return false;
+        }
 
-    public double ToNumber() => Kind switch
+        if (ReferenceEquals(r, TrueSentinel))
+        {
+            return true;
+        }
+
+        if (ReferenceEquals(r, NumberSentinel))
+        {
+            return !double.IsNaN(_number) && _number != 0.0;
+        }
+
+        if (r is string s)
+        {
+            return s.Length != 0;
+        }
+
+        return true;
+    }
+
+    public double ToNumber()
     {
-        JsValueKind.Undefined => double.NaN,
-        JsValueKind.Null => 0.0,
-        JsValueKind.Boolean => BooleanValue ? 1.0 : 0.0,
-        JsValueKind.Number => NumberValue,
-        JsValueKind.String => ParseJsNumber(StringValue!),
-        JsValueKind.Array => ParseJsNumber(ToJsString()),
-        _ => double.NaN,
-    };
+        var r = _ref;
+        if (ReferenceEquals(r, NumberSentinel)) return _number;
+        if (r is null) return double.NaN;
+        if (ReferenceEquals(r, NullSentinel) || ReferenceEquals(r, FalseSentinel)) return 0.0;
+        if (ReferenceEquals(r, TrueSentinel)) return 1.0;
+        if (r is string s) return ParseJsNumber(s);
+        if (r is JsArray) return ParseJsNumber(ToJsString());
+        return double.NaN;
+    }
 
     public int ToInt32()
     {
@@ -1915,6 +2113,15 @@ public readonly struct JsValue : IEquatable<JsValue>
             return "0";
         }
 
+        if (d >= 0.0 && d < SmallIntCacheSize)
+        {
+            var i = (int)d;
+            if (i == d)
+            {
+                return SmallIntStrings[i];
+            }
+        }
+
         // Exact integer within safe range
         if (Math.Truncate(d) == d && Math.Abs(d) < 1e21)
         {
@@ -1924,44 +2131,58 @@ public readonly struct JsValue : IEquatable<JsValue>
         return d.ToString("G15", CultureInfo.InvariantCulture);
     }
 
-    public string TypeOf() => Kind switch
+    public string TypeOf()
     {
-        JsValueKind.Undefined => "undefined",
-        JsValueKind.Null => "object",
-        JsValueKind.Boolean => "boolean",
-        JsValueKind.Number => "number",
-        JsValueKind.String => "string",
-        JsValueKind.Symbol => "symbol",
-        JsValueKind.Function or JsValueKind.NativeFunction => "function",
-        _ => IsCallable ? "function" : "object",
-    };
-
-    public static bool StrictEquals(JsValue a, JsValue b)
-    {
-        if (a.Kind != b.Kind)
-        {
-            return false;
-        }
-
-        return a.Kind switch
-        {
-            JsValueKind.Undefined or JsValueKind.Null => true,
-            JsValueKind.Boolean => a.BooleanValue == b.BooleanValue,
-            JsValueKind.Number => !double.IsNaN(a.NumberValue) && !double.IsNaN(b.NumberValue) && a.NumberValue == b.NumberValue,
-            JsValueKind.String => string.Equals(a.StringValue, b.StringValue, StringComparison.Ordinal),
-            _ => ReferenceEquals(a.ObjectValue, b.ObjectValue),
-        };
+        var r = _ref;
+        if (r is null) return "undefined";
+        if (ReferenceEquals(r, NumberSentinel)) return "number";
+        if (r is string) return "string";
+        if (ReferenceEquals(r, NullSentinel)) return "object";
+        if (ReferenceEquals(r, TrueSentinel) || ReferenceEquals(r, FalseSentinel)) return "boolean";
+        if (r is JsSymbol) return "symbol";
+        if (r is JsFunction or JsNativeFunction) return "function";
+        return IsCallable ? "function" : "object";
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool StrictEquals(JsValue a, JsValue b)
+    {
+        var ar = a._ref;
+        var br = b._ref;
+        if (ReferenceEquals(ar, br))
+        {
+            return !ReferenceEquals(ar, NumberSentinel) || a._number == b._number;
+        }
+
+        if (ar is string sa && br is string sb)
+        {
+            return string.Equals(sa, sb, StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool SameValueZero(JsValue a, JsValue b)
     {
-        if (a.Kind == JsValueKind.Number && b.Kind == JsValueKind.Number &&
-            double.IsNaN(a.NumberValue) && double.IsNaN(b.NumberValue))
+        var ar = a._ref;
+        var br = b._ref;
+        if (ReferenceEquals(ar, br))
         {
+            if (ReferenceEquals(ar, NumberSentinel))
+            {
+                return a._number == b._number || (double.IsNaN(a._number) && double.IsNaN(b._number));
+            }
+
             return true;
         }
 
-        return StrictEquals(a, b);
+        if (ar is string sa && br is string sb)
+        {
+            return string.Equals(sa, sb, StringComparison.Ordinal);
+        }
+
+        return false;
     }
 
     public static bool AbstractEquals(JsValue a, JsValue b)
@@ -2013,15 +2234,22 @@ public readonly struct JsValue : IEquatable<JsValue>
 
     public override bool Equals(object? obj) => obj is JsValue other && Equals(other);
 
-    public override int GetHashCode() => Kind switch
+    public override int GetHashCode()
     {
-        JsValueKind.Undefined => 0,
-        JsValueKind.Null => 1,
-        JsValueKind.Boolean => HashCode.Combine(Kind, BooleanValue),
-        JsValueKind.Number => HashCode.Combine(Kind, double.IsNaN(NumberValue) ? double.NaN : (NumberValue == 0.0 ? 0.0 : NumberValue)),
-        JsValueKind.String => HashCode.Combine(Kind, StringValue),
-        _ => HashCode.Combine(Kind, ObjectValue),
-    };
+        var r = _ref;
+        if (r is null) return 0;
+        if (ReferenceEquals(r, NullSentinel)) return 1;
+        if (ReferenceEquals(r, TrueSentinel)) return 2;
+        if (ReferenceEquals(r, FalseSentinel)) return 3;
+        if (ReferenceEquals(r, NumberSentinel))
+        {
+            var d = _number;
+            return d == 0.0 ? 0.0.GetHashCode() : (double.IsNaN(d) ? double.NaN.GetHashCode() : d.GetHashCode());
+        }
+
+        if (r is string s) return HashCode.Combine(JsValueKind.String, s);
+        return RuntimeHelpers.GetHashCode(r);
+    }
 
     public static bool operator ==(JsValue left, JsValue right) => StrictEquals(left, right);
     public static bool operator !=(JsValue left, JsValue right) => !StrictEquals(left, right);

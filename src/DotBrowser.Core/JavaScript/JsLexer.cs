@@ -1,9 +1,11 @@
+using System.Buffers;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace DotBrowser.Core.JavaScript;
 
-internal enum JsTokenKind
+internal enum JsTokenKind : byte
 {
     Eof,
     Number,
@@ -121,29 +123,77 @@ internal enum JsTokenKind
     UShr,             // >>>
 }
 
-internal readonly record struct JsToken(
-    JsTokenKind Kind,
-    string Text,
-    double NumberValue,
-    string? RegexFlags,
-    int Line,
-    int Column,
-    bool PrecededByNewline,
-    string? RawText = null);
+internal readonly struct JsToken
+{
+    private const byte FlagPrecededByNewline = 1;
+    private const byte FlagFollowedByArrow = 2;
+
+    public readonly double NumberValue;
+    public readonly string Text;
+    public readonly string? Extra; // RegexFlags for Regex, RawText for Template*
+    public readonly int StartPos;
+    public readonly int EndPos;
+    public readonly JsTokenKind Kind;
+    private readonly byte _flags;
+
+    public bool PrecededByNewline => (_flags & FlagPrecededByNewline) != 0;
+    public bool FollowedByArrow => (_flags & FlagFollowedByArrow) != 0;
+    public string? RegexFlags => Kind == JsTokenKind.Regex ? Extra : null;
+    public string? RawText => Extra;
+
+    public JsToken(
+        JsTokenKind kind,
+        string text,
+        double numberValue,
+        string? extra,
+        int startPos,
+        int endPos,
+        bool precededByNewline,
+        bool followedByArrow = false)
+    {
+        Kind = kind;
+        Text = text;
+        NumberValue = numberValue;
+        Extra = extra;
+        StartPos = startPos;
+        EndPos = endPos;
+        _flags = (byte)((precededByNewline ? FlagPrecededByNewline : 0) | (followedByArrow ? FlagFollowedByArrow : 0));
+    }
+
+    private JsToken(JsTokenKind kind, string text, double numberValue, string? extra, int startPos, int endPos, byte flags)
+    {
+        Kind = kind;
+        Text = text;
+        NumberValue = numberValue;
+        Extra = extra;
+        StartPos = startPos;
+        EndPos = endPos;
+        _flags = flags;
+    }
+
+    public JsToken WithFollowedByArrow() =>
+        new(Kind, Text, NumberValue, Extra, StartPos, EndPos, (byte)(_flags | FlagFollowedByArrow));
+}
 
 internal sealed class JsLexer
 {
+    private static readonly SearchValues<char> TemplateSpecialChars = SearchValues.Create("`$\\\r");
+
     private readonly string _source;
+    private readonly int _startOffset;
+    private readonly int _endOffset;
     private int _pos;
-    private int _line = 1;
-    private int _col = 1;
+
+    // Per-lexer identifier interning cache (eliminates duplicate string allocations across minified bundles)
+    private readonly Dictionary<string, string> _identIntern;
 
     // Track template literal brace nesting so `}` closes a `${...}` expression
     private readonly Stack<int> _templateBraceDepths = new();
     private int _braceDepth;
 
-    // Track paren/brace context for regex literal vs division disambiguation
+    // Track paren/brace context for regex literal vs division disambiguation & O(1) arrow paren tagging
     private readonly Stack<bool> _parenIsControlHeader = new();
+    private readonly Stack<int> _parenTokenIndices = new();
     private bool _lastRParenWasControlHeader;
     private readonly Stack<bool> _braceIsBlock = new();
     private bool _lastRBraceWasBlock;
@@ -151,24 +201,51 @@ internal sealed class JsLexer
     private JsTokenKind _prevTokenKind = JsTokenKind.Semicolon;
 
     public JsLexer(string source)
+        : this(source ?? string.Empty, 0, (source ?? string.Empty).Length)
+    {
+    }
+
+    public JsLexer(string source, int startOffset, int endOffset)
     {
         _source = source ?? string.Empty;
+        _startOffset = Math.Clamp(startOffset, 0, _source.Length);
+        _endOffset = Math.Clamp(endOffset, _startOffset, _source.Length);
+        _pos = _startOffset;
+        var spanLen = _endOffset - _startOffset;
+        _identIntern = new Dictionary<string, string>(spanLen > 4096 ? 256 : 32, StringComparer.Ordinal);
     }
 
     public List<JsToken> Tokenize()
     {
-        var tokens = new List<JsToken>();
+        var spanLen = _endOffset - _startOffset;
+        var tokens = new List<JsToken>(Math.Max(16, spanLen / 4));
+        var lastClosedParenIdx = -1;
+
         while (true)
         {
             var tok = NextToken();
+            if (lastClosedParenIdx >= 0)
+            {
+                if (tok.Kind == JsTokenKind.Arrow && !tok.PrecededByNewline)
+                {
+                    tokens[lastClosedParenIdx] = tokens[lastClosedParenIdx].WithFollowedByArrow();
+                }
+
+                lastClosedParenIdx = -1;
+            }
+
+            var tokIdx = tokens.Count;
             tokens.Add(tok);
+
             if (tok.Kind == JsTokenKind.LParen)
             {
                 _parenIsControlHeader.Push(_prevTokenKind is JsTokenKind.If or JsTokenKind.For or JsTokenKind.While);
+                _parenTokenIndices.Push(tokIdx);
             }
             else if (tok.Kind == JsTokenKind.RParen)
             {
                 _lastRParenWasControlHeader = _parenIsControlHeader.Count > 0 && _parenIsControlHeader.Pop();
+                lastClosedParenIdx = _parenTokenIndices.Count > 0 ? _parenTokenIndices.Pop() : -1;
             }
             else if (tok.Kind == JsTokenKind.LBrace)
             {
@@ -192,109 +269,103 @@ internal sealed class JsLexer
         return tokens;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private char Peek(int offset = 0)
     {
         var idx = _pos + offset;
-        return idx >= 0 && idx < _source.Length ? _source[idx] : '\0';
+        return idx >= _startOffset && idx < _endOffset ? _source[idx] : '\0';
     }
 
-    private char Advance()
-    {
-        var ch = _source[_pos++];
-        if (ch == '\n')
-        {
-            _line++;
-            _col = 1;
-        }
-        else
-        {
-            _col++;
-        }
-
-        return ch;
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private char Advance() => _source[_pos++];
 
     private bool SkipWhitespaceAndComments()
     {
+        var src = _source;
+        var end = _endOffset;
+        var pos = _pos;
         var sawNewline = false;
-        while (_pos < _source.Length)
+
+        while (pos < end)
         {
-            var ch = Peek();
+            var ch = src[pos];
             if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\v' || ch == '\f' || ch == '\uFEFF')
             {
-                Advance();
+                pos++;
                 continue;
             }
 
             if (ch == '\n' || ch == '\u2028' || ch == '\u2029')
             {
                 sawNewline = true;
-                Advance();
+                pos++;
                 continue;
             }
 
-            // Single-line comment // or HTML comment <!--
-            if ((ch == '/' && Peek(1) == '/') ||
-                (ch == '<' && Peek(1) == '!' && Peek(2) == '-' && Peek(3) == '-'))
+            if (ch == '/' && pos + 1 < end)
             {
-                while (_pos < _source.Length && Peek() != '\n' && Peek() != '\r')
+                var next = src[pos + 1];
+                if (next == '/')
                 {
-                    Advance();
+                    pos += 2;
+                    var nlIdx = src.AsSpan(pos, end - pos).IndexOfAny('\n', '\r');
+                    pos = nlIdx >= 0 ? pos + nlIdx : end;
+                    continue;
                 }
 
+                if (next == '*')
+                {
+                    pos += 2;
+                    var closeIdx = src.AsSpan(pos, end - pos).IndexOf("*/", StringComparison.Ordinal);
+                    if (closeIdx >= 0)
+                    {
+                        if (!sawNewline && src.AsSpan(pos, closeIdx).IndexOf('\n') >= 0)
+                        {
+                            sawNewline = true;
+                        }
+
+                        pos += closeIdx + 2;
+                    }
+                    else
+                    {
+                        pos = end;
+                    }
+
+                    continue;
+                }
+            }
+
+            // HTML comment <!--
+            if (ch == '<' && pos + 3 < end && src[pos + 1] == '!' && src[pos + 2] == '-' && src[pos + 3] == '-')
+            {
+                pos += 4;
+                var nlIdx = src.AsSpan(pos, end - pos).IndexOfAny('\n', '\r');
+                pos = nlIdx >= 0 ? pos + nlIdx : end;
                 continue;
             }
 
             // HTML close comment --> at start of line
-            if ((sawNewline || _pos == 0) && ch == '-' && Peek(1) == '-' && Peek(2) == '>')
+            if ((sawNewline || pos == _startOffset) && ch == '-' && pos + 2 < end && src[pos + 1] == '-' && src[pos + 2] == '>')
             {
-                while (_pos < _source.Length && Peek() != '\n' && Peek() != '\r')
-                {
-                    Advance();
-                }
-
-                continue;
-            }
-
-            // Multi-line comment /* ... */
-            if (ch == '/' && Peek(1) == '*')
-            {
-                Advance();
-                Advance();
-                while (_pos < _source.Length)
-                {
-                    if (Peek() == '*' && Peek(1) == '/')
-                    {
-                        Advance();
-                        Advance();
-                        break;
-                    }
-
-                    if (Peek() == '\n')
-                    {
-                        sawNewline = true;
-                    }
-
-                    Advance();
-                }
-
+                pos += 3;
+                var nlIdx = src.AsSpan(pos, end - pos).IndexOfAny('\n', '\r');
+                pos = nlIdx >= 0 ? pos + nlIdx : end;
                 continue;
             }
 
             // Hashbang #! at very start of script
-            if (_pos == 0 && ch == '#' && Peek(1) == '!')
+            if (pos == _startOffset && ch == '#' && pos + 1 < end && src[pos + 1] == '!')
             {
-                while (_pos < _source.Length && Peek() != '\n')
-                {
-                    Advance();
-                }
-
+                pos += 2;
+                var nlIdx = src.AsSpan(pos, end - pos).IndexOf('\n');
+                pos = nlIdx >= 0 ? pos + nlIdx : end;
                 continue;
             }
 
             break;
         }
 
+        _pos = pos;
         return sawNewline;
     }
 
@@ -313,104 +384,156 @@ internal sealed class JsLexer
     private JsToken NextToken()
     {
         var sawNewline = SkipWhitespaceAndComments();
-        var startLine = _line;
-        var startCol = _col;
+        var startPos = _pos;
 
-        if (_pos >= _source.Length)
+        if (startPos >= _endOffset)
         {
-            return new JsToken(JsTokenKind.Eof, string.Empty, 0, null, startLine, startCol, sawNewline);
+            return new JsToken(JsTokenKind.Eof, string.Empty, 0, null, startPos, startPos, sawNewline);
         }
 
-        var ch = Peek();
+        var ch = _source[startPos];
 
         // Check closing brace of template expression
         if (ch == '}' && _templateBraceDepths.Count > 0 && _braceDepth == _templateBraceDepths.Peek())
         {
             _templateBraceDepths.Pop();
-            Advance(); // consume '}'
-            return ReadTemplatePart(isHead: false, startLine, startCol, sawNewline);
+            _pos++; // consume '}'
+            return ReadTemplatePart(isHead: false, startPos, sawNewline);
         }
 
         // Template literal start
         if (ch == '`')
         {
-            Advance(); // consume '`'
-            return ReadTemplatePart(isHead: true, startLine, startCol, sawNewline);
+            _pos++; // consume '`'
+            return ReadTemplatePart(isHead: true, startPos, sawNewline);
         }
 
         // String literal
         if (ch == '"' || ch == '\'')
         {
-            return ReadString(startLine, startCol, sawNewline);
+            return ReadString(startPos, sawNewline);
         }
 
         // Number literal
-        if (char.IsAsciiDigit(ch) || (ch == '.' && char.IsAsciiDigit(Peek(1))))
+        if (char.IsAsciiDigit(ch) || (ch == '.' && startPos + 1 < _endOffset && char.IsAsciiDigit(_source[startPos + 1])))
         {
-            return ReadNumber(startLine, startCol, sawNewline);
+            return ReadNumber(startPos, sawNewline);
+        }
+
+        // Identifier or keyword (ASCII fast path first)
+        if (IsIdentStart(ch))
+        {
+            return ReadIdentifier(startPos, sawNewline);
         }
 
         // Private class identifier (#field)
-        if (ch == '#' && IsIdentStart(Peek(1)))
+        if (ch == '#' && startPos + 1 < _endOffset && IsIdentStart(_source[startPos + 1]))
         {
-            Advance();
-            var privSb = new StringBuilder();
-            privSb.Append('#');
-            while (_pos < _source.Length && IsIdentPart(Peek()))
+            var p = startPos + 2;
+            while (p < _endOffset && IsIdentPart(_source[p]))
             {
-                privSb.Append(Advance());
+                p++;
             }
-            return new JsToken(JsTokenKind.Identifier, privSb.ToString(), 0, null, startLine, startCol, sawNewline);
-        }
 
-        // Identifier or keyword
-        if (IsIdentStart(ch))
-        {
-            return ReadIdentifier(startLine, startCol, sawNewline);
+            _pos = p;
+            var text = InternSpan(_source.AsSpan(startPos, p - startPos));
+            return new JsToken(JsTokenKind.Identifier, text, 0, null, startPos, p, sawNewline);
         }
 
         // Regex literal vs division
         if (ch == '/' && CanStartRegex())
         {
-            return ReadRegex(startLine, startCol, sawNewline);
+            return ReadRegex(startPos, sawNewline);
         }
 
         // Punctuators & operators
-        return ReadOperator(startLine, startCol, sawNewline);
+        return ReadOperator(startPos, sawNewline);
     }
 
-    private JsToken ReadTemplatePart(bool isHead, int line, int col, bool sawNewline)
+    private JsToken ReadTemplatePart(bool isHead, int startPos, bool sawNewline)
     {
-        var sb = new StringBuilder();
-        var rawSb = new StringBuilder();
-        while (_pos < _source.Length)
+        var contentStart = _pos;
+        var span = _source.AsSpan(contentStart, _endOffset - contentStart);
+
+        // Fast path: no escapes, no \r, and no '$' before closing '`' or '${'
+        var scanPos = 0;
+        while (scanPos < span.Length)
         {
-            var ch = Peek();
-            if (ch == '`')
+            var rel = span.Slice(scanPos).IndexOfAny(TemplateSpecialChars);
+            if (rel < 0)
             {
-                Advance();
-                var kind = isHead ? JsTokenKind.TemplateNoSub : JsTokenKind.TemplateTail;
-                return new JsToken(kind, sb.ToString(), 0, null, line, col, sawNewline, rawSb.ToString());
+                _pos = _endOffset;
+                var unterm = _source.Substring(contentStart, _endOffset - contentStart);
+                return new JsToken(isHead ? JsTokenKind.TemplateNoSub : JsTokenKind.TemplateTail, unterm, 0, unterm, startPos, _pos, sawNewline);
             }
 
-            if (ch == '$' && Peek(1) == '{')
+            var hitIdx = scanPos + rel;
+            var hit = span[hitIdx];
+            if (hit == '`')
             {
-                Advance();
-                Advance();
+                var str = hitIdx == 0 ? string.Empty : _source.Substring(contentStart, hitIdx);
+                _pos = contentStart + hitIdx + 1;
+                var kind = isHead ? JsTokenKind.TemplateNoSub : JsTokenKind.TemplateTail;
+                return new JsToken(kind, str, 0, str, startPos, _pos, sawNewline);
+            }
+
+            if (hit == '$')
+            {
+                if (hitIdx + 1 < span.Length && span[hitIdx + 1] == '{')
+                {
+                    var str = hitIdx == 0 ? string.Empty : _source.Substring(contentStart, hitIdx);
+                    _pos = contentStart + hitIdx + 2;
+                    _templateBraceDepths.Push(_braceDepth);
+                    var kind = isHead ? JsTokenKind.TemplateHead : JsTokenKind.TemplateMiddle;
+                    return new JsToken(kind, str, 0, str, startPos, _pos, sawNewline);
+                }
+
+                scanPos = hitIdx + 1;
+                continue;
+            }
+
+            // Encountered '\\' or '\r': fall through to StringBuilder path starting at hitIdx
+            break;
+        }
+
+        // Slow path with escapes / CR normalization
+        var sb = new StringBuilder(32);
+        var rawSb = new StringBuilder(32);
+        if (scanPos > 0)
+        {
+            var prefix = _source.AsSpan(contentStart, scanPos);
+            sb.Append(prefix);
+            rawSb.Append(prefix);
+            _pos = contentStart + scanPos;
+        }
+
+        while (_pos < _endOffset)
+        {
+            var ch = _source[_pos];
+            if (ch == '`')
+            {
+                _pos++;
+                var kind = isHead ? JsTokenKind.TemplateNoSub : JsTokenKind.TemplateTail;
+                return new JsToken(kind, sb.ToString(), 0, rawSb.ToString(), startPos, _pos, sawNewline);
+            }
+
+            if (ch == '$' && _pos + 1 < _endOffset && _source[_pos + 1] == '{')
+            {
+                _pos += 2;
                 _templateBraceDepths.Push(_braceDepth);
                 var kind = isHead ? JsTokenKind.TemplateHead : JsTokenKind.TemplateMiddle;
-                return new JsToken(kind, sb.ToString(), 0, null, line, col, sawNewline, rawSb.ToString());
+                return new JsToken(kind, sb.ToString(), 0, rawSb.ToString(), startPos, _pos, sawNewline);
             }
 
             if (ch == '\\')
             {
                 var escStart = _pos;
-                Advance();
-                if (_pos < _source.Length && (Peek() == '\n' || Peek() == '\r'))
+                _pos++;
+                if (_pos < _endOffset && (_source[_pos] == '\n' || _source[_pos] == '\r'))
                 {
-                    if (Advance() == '\r' && Peek() == '\n')
+                    if (_source[_pos++] == '\r' && _pos < _endOffset && _source[_pos] == '\n')
                     {
-                        Advance();
+                        _pos++;
                     }
 
                     rawSb.Append("\\\n");
@@ -424,10 +547,10 @@ internal sealed class JsLexer
 
             if (ch == '\r')
             {
-                Advance();
-                if (Peek() == '\n')
+                _pos++;
+                if (_pos < _endOffset && _source[_pos] == '\n')
                 {
-                    Advance();
+                    _pos++;
                 }
 
                 sb.Append('\n');
@@ -435,7 +558,7 @@ internal sealed class JsLexer
                 continue;
             }
 
-            var c = Advance();
+            var c = _source[_pos++];
             sb.Append(c);
             rawSb.Append(c);
         }
@@ -444,32 +567,54 @@ internal sealed class JsLexer
             isHead ? JsTokenKind.TemplateNoSub : JsTokenKind.TemplateTail,
             sb.ToString(),
             0,
-            null,
-            line,
-            col,
-            sawNewline,
-            rawSb.ToString());
+            rawSb.ToString(),
+            startPos,
+            _pos,
+            sawNewline);
     }
 
-    private JsToken ReadString(int line, int col, bool sawNewline)
+    private JsToken ReadString(int startPos, bool sawNewline)
     {
-        var quote = Advance();
-        var sb = new StringBuilder();
-        while (_pos < _source.Length)
+        var quote = _source[_pos++];
+        var contentStart = _pos;
+        var rest = _source.AsSpan(contentStart, _endOffset - contentStart);
+        var idx = rest.IndexOfAny(quote, '\\');
+        if (idx >= 0 && rest[idx] == quote)
         {
-            var ch = Advance();
+            _pos = contentStart + idx + 1;
+            var str = idx == 0 ? string.Empty : _source.Substring(contentStart, idx);
+            return new JsToken(JsTokenKind.String, str, 0, null, startPos, _pos, sawNewline);
+        }
+
+        if (idx < 0)
+        {
+            _pos = _endOffset;
+            return new JsToken(JsTokenKind.String, _source.Substring(contentStart, _endOffset - contentStart), 0, null, startPos, _pos, sawNewline);
+        }
+
+        // Contains escape character: seed StringBuilder with clean prefix
+        var sb = new StringBuilder(idx + 16);
+        if (idx > 0)
+        {
+            sb.Append(rest.Slice(0, idx));
+        }
+
+        _pos = contentStart + idx;
+        while (_pos < _endOffset)
+        {
+            var ch = _source[_pos++];
             if (ch == quote)
             {
-                return new JsToken(JsTokenKind.String, sb.ToString(), 0, null, line, col, sawNewline);
+                return new JsToken(JsTokenKind.String, sb.ToString(), 0, null, startPos, _pos, sawNewline);
             }
 
             if (ch == '\\')
             {
-                if (_pos < _source.Length && (Peek() == '\n' || Peek() == '\r'))
+                if (_pos < _endOffset && (_source[_pos] == '\n' || _source[_pos] == '\r'))
                 {
-                    if (Advance() == '\r' && Peek() == '\n')
+                    if (_source[_pos++] == '\r' && _pos < _endOffset && _source[_pos] == '\n')
                     {
-                        Advance();
+                        _pos++;
                     }
 
                     continue;
@@ -482,17 +627,17 @@ internal sealed class JsLexer
             sb.Append(ch);
         }
 
-        return new JsToken(JsTokenKind.String, sb.ToString(), 0, null, line, col, sawNewline);
+        return new JsToken(JsTokenKind.String, sb.ToString(), 0, null, startPos, _pos, sawNewline);
     }
 
     private string ReadEscapeChar()
     {
-        if (_pos >= _source.Length)
+        if (_pos >= _endOffset)
         {
             return string.Empty;
         }
 
-        var ch = Advance();
+        var ch = _source[_pos++];
         return ch switch
         {
             'n' => "\n",
@@ -515,34 +660,33 @@ internal sealed class JsLexer
 
     private string ReadHexEscape(int count)
     {
-        var hex = new StringBuilder(count);
-        for (var i = 0; i < count && _pos < _source.Length; i++)
-        {
-            hex.Append(Advance());
-        }
-
-        return int.TryParse(hex.ToString(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code)
+        var start = _pos;
+        var avail = Math.Min(count, _endOffset - start);
+        _pos = start + avail;
+        var span = _source.AsSpan(start, avail);
+        return int.TryParse(span, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code)
             ? ((char)code).ToString()
-            : hex.ToString();
+            : span.ToString();
     }
 
     private string ReadUnicodeEscape()
     {
-        if (Peek() == '{')
+        if (_pos < _endOffset && _source[_pos] == '{')
         {
-            Advance();
-            var hex = new StringBuilder();
-            while (_pos < _source.Length && Peek() != '}')
+            _pos++;
+            var start = _pos;
+            while (_pos < _endOffset && _source[_pos] != '}')
             {
-                hex.Append(Advance());
+                _pos++;
             }
 
-            if (Peek() == '}')
+            var span = _source.AsSpan(start, _pos - start);
+            if (_pos < _endOffset && _source[_pos] == '}')
             {
-                Advance();
+                _pos++;
             }
 
-            if (int.TryParse(hex.ToString(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var cp))
+            if (int.TryParse(span, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var cp))
             {
                 if (cp >= 0 && cp <= 0xFFFF) return ((char)cp).ToString();
                 if (cp > 0xFFFF && cp <= 0x10FFFF) return char.ConvertFromUtf32(cp);
@@ -554,91 +698,208 @@ internal sealed class JsLexer
         return ReadHexEscape(4);
     }
 
-    private JsToken ReadNumber(int line, int col, bool sawNewline)
+    private JsToken ReadNumber(int startPos, bool sawNewline)
     {
-        var sb = new StringBuilder();
-        if (Peek() == '0' && (Peek(1) is 'x' or 'X' or 'b' or 'B' or 'o' or 'O'))
+        var src = _source;
+        var end = _endOffset;
+        var pos = startPos;
+
+        // Hex / binary / octal literals
+        if (src[pos] == '0' && pos + 1 < end && (src[pos + 1] is 'x' or 'X' or 'b' or 'B' or 'o' or 'O'))
         {
-            sb.Append(Advance());
-            var prefix = Advance();
-            sb.Append(prefix);
-            while (_pos < _source.Length && (IsHexDigit(Peek()) || Peek() == '_'))
+            var radixChar = src[pos + 1];
+            pos += 2;
+            var hasSep = false;
+            var digitStart = pos;
+            while (pos < end)
             {
-                var c = Advance();
-                if (c != '_')
+                var c = src[pos];
+                if (IsHexDigit(c))
                 {
-                    sb.Append(c);
+                    pos++;
+                }
+                else if (c == '_')
+                {
+                    hasSep = true;
+                    pos++;
+                }
+                else
+                {
+                    break;
                 }
             }
 
-            var text = sb.ToString();
-            var val = JsValue.ParseJsNumber(text);
-            return new JsToken(JsTokenKind.Number, text, val, null, line, col, sawNewline);
+            if (pos < end && src[pos] == 'n')
+            {
+                pos++;
+            }
+
+            _pos = pos;
+            var numSlice = !hasSep
+                ? src.AsSpan(startPos, pos - startPos - (src[pos - 1] == 'n' ? 1 : 0))
+                : StripUnderscores(src.AsSpan(startPos, pos - startPos - (src[pos - 1] == 'n' ? 1 : 0)));
+            var val = ParseRadixNumber(radixChar, numSlice.Slice(2));
+            return new JsToken(JsTokenKind.Number, string.Empty, val, null, startPos, pos, sawNewline);
         }
 
-        while (_pos < _source.Length && (char.IsAsciiDigit(Peek()) || Peek() == '_'))
+        // Fast path: plain decimal integer (zero StringBuilder, zero string, zero double.TryParse)
+        long intAcc = 0;
+        var digits = 0;
+        var hasSeparator = false;
+        while (pos < end)
         {
-            var c = Advance();
-            if (c != '_')
+            var c = src[pos];
+            if ((uint)(c - '0') <= 9u)
             {
-                sb.Append(c);
+                if (digits < 15)
+                {
+                    intAcc = intAcc * 10 + (c - '0');
+                }
+
+                digits++;
+                pos++;
+            }
+            else if (c == '_')
+            {
+                hasSeparator = true;
+                pos++;
+            }
+            else
+            {
+                break;
             }
         }
 
-        if (Peek() == '.')
+        var isFloat = false;
+        if (pos < end && src[pos] == '.')
         {
-            sb.Append(Advance());
-            while (_pos < _source.Length && (char.IsAsciiDigit(Peek()) || Peek() == '_'))
+            isFloat = true;
+            pos++;
+            while (pos < end)
             {
-                var c = Advance();
-                if (c != '_')
+                var c = src[pos];
+                if ((uint)(c - '0') <= 9u)
                 {
-                    sb.Append(c);
+                    pos++;
+                }
+                else if (c == '_')
+                {
+                    hasSeparator = true;
+                    pos++;
+                }
+                else
+                {
+                    break;
                 }
             }
         }
 
-        if (Peek() is 'e' or 'E')
+        if (pos < end && (src[pos] == 'e' || src[pos] == 'E'))
         {
-            sb.Append(Advance());
-            if (Peek() is '+' or '-')
+            isFloat = true;
+            pos++;
+            if (pos < end && (src[pos] == '+' || src[pos] == '-'))
             {
-                sb.Append(Advance());
+                pos++;
             }
 
-            while (_pos < _source.Length && (char.IsAsciiDigit(Peek()) || Peek() == '_'))
+            while (pos < end)
             {
-                var c = Advance();
-                if (c != '_')
+                var c = src[pos];
+                if ((uint)(c - '0') <= 9u)
                 {
-                    sb.Append(c);
+                    pos++;
+                }
+                else if (c == '_')
+                {
+                    hasSeparator = true;
+                    pos++;
+                }
+                else
+                {
+                    break;
                 }
             }
         }
 
-        // Optional BigInt suffix 'n' (treat as number in DotJS)
-        if (Peek() == 'n')
+        var numEnd = pos;
+        if (pos < end && src[pos] == 'n')
         {
-            Advance();
+            pos++;
         }
 
-        var numText = sb.ToString();
-        double.TryParse(numText, NumberStyles.Float, CultureInfo.InvariantCulture, out var numVal);
-        return new JsToken(JsTokenKind.Number, numText, numVal, null, line, col, sawNewline);
+        _pos = pos;
+
+        if (!isFloat && digits > 0 && digits <= 15)
+        {
+            return new JsToken(JsTokenKind.Number, string.Empty, (double)intAcc, null, startPos, pos, sawNewline);
+        }
+
+        var span = hasSeparator
+            ? StripUnderscores(src.AsSpan(startPos, numEnd - startPos))
+            : src.AsSpan(startPos, numEnd - startPos);
+        double.TryParse(span, NumberStyles.Float, CultureInfo.InvariantCulture, out var numVal);
+        return new JsToken(JsTokenKind.Number, string.Empty, numVal, null, startPos, pos, sawNewline);
     }
 
-    private JsToken ReadRegex(int line, int col, bool sawNewline)
+    private static ReadOnlySpan<char> StripUnderscores(ReadOnlySpan<char> span)
     {
-        Advance(); // consume opening '/'
-        var pattern = new StringBuilder();
-        var inCharClass = false;
-        while (_pos < _source.Length)
+        var sb = new StringBuilder(span.Length);
+        for (var i = 0; i < span.Length; i++)
         {
-            var ch = Advance();
-            if (ch == '\\' && _pos < _source.Length)
+            if (span[i] != '_') sb.Append(span[i]);
+        }
+
+        return sb.ToString().AsSpan();
+    }
+
+    private static double ParseRadixNumber(char radixChar, ReadOnlySpan<char> digits)
+    {
+        if (digits.IsEmpty) return double.NaN;
+        if (radixChar is 'x' or 'X')
+        {
+            if (long.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var hex))
             {
-                pattern.Append(ch);
-                pattern.Append(Advance());
+                return hex;
+            }
+
+            double acc = 0;
+            for (var i = 0; i < digits.Length; i++)
+            {
+                var c = digits[i];
+                var d = c <= '9' ? c - '0' : (c <= 'F' ? c - 'A' + 10 : c - 'a' + 10);
+                if ((uint)d >= 16u) return double.NaN;
+                acc = acc * 16 + d;
+            }
+
+            return acc;
+        }
+
+        var radix = radixChar is 'b' or 'B' ? 2 : 8;
+        double acc2 = 0;
+        for (var i = 0; i < digits.Length; i++)
+        {
+            var d = digits[i] - '0';
+            if ((uint)d >= (uint)radix) return double.NaN;
+            acc2 = acc2 * radix + d;
+        }
+
+        return acc2;
+    }
+
+    private JsToken ReadRegex(int startPos, bool sawNewline)
+    {
+        var src = _source;
+        var end = _endOffset;
+        var pos = startPos + 1; // skip opening '/'
+        var patStart = pos;
+        var inCharClass = false;
+        while (pos < end)
+        {
+            var ch = src[pos++];
+            if (ch == '\\' && pos < end)
+            {
+                pos++;
                 continue;
             }
 
@@ -654,77 +915,131 @@ internal sealed class JsLexer
             {
                 break;
             }
-
-            pattern.Append(ch);
         }
 
-        var flags = new StringBuilder();
-        while (_pos < _source.Length && char.IsAsciiLetter(Peek()))
+        var patEnd = (pos > patStart && src[pos - 1] == '/') ? pos - 1 : pos;
+        var flagStart = pos;
+        while (pos < end && char.IsAsciiLetter(src[pos]))
         {
-            flags.Append(Advance());
+            pos++;
         }
 
-        return new JsToken(JsTokenKind.Regex, pattern.ToString(), 0, flags.ToString(), line, col, sawNewline);
+        _pos = pos;
+        var pattern = src.Substring(patStart, patEnd - patStart);
+        var flags = pos > flagStart ? InternSpan(src.AsSpan(flagStart, pos - flagStart)) : string.Empty;
+        return new JsToken(JsTokenKind.Regex, pattern, 0, flags, startPos, pos, sawNewline);
     }
 
-    private JsToken ReadIdentifier(int line, int col, bool sawNewline)
+    private JsToken ReadIdentifier(int startPos, bool sawNewline)
     {
-        var sb = new StringBuilder();
-        while (_pos < _source.Length && IsIdentPart(Peek()))
+        var src = _source;
+        var end = _endOffset;
+        var pos = startPos + 1;
+        while (pos < end && IsIdentPart(src[pos]))
         {
-            sb.Append(Advance());
+            pos++;
         }
 
-        var text = sb.ToString();
-        var kind = text switch
-        {
-            "var" => JsTokenKind.Var,
-            "let" => JsTokenKind.Let,
-            "const" => JsTokenKind.Const,
-            "function" => JsTokenKind.Function,
-            "return" => JsTokenKind.Return,
-            "if" => JsTokenKind.If,
-            "else" => JsTokenKind.Else,
-            "for" => JsTokenKind.For,
-            "while" => JsTokenKind.While,
-            "do" => JsTokenKind.Do,
-            "switch" => JsTokenKind.Switch,
-            "case" => JsTokenKind.Case,
-            "default" => JsTokenKind.Default,
-            "break" => JsTokenKind.Break,
-            "continue" => JsTokenKind.Continue,
-            "try" => JsTokenKind.Try,
-            "catch" => JsTokenKind.Catch,
-            "finally" => JsTokenKind.Finally,
-            "throw" => JsTokenKind.Throw,
-            "new" => JsTokenKind.New,
-            "this" => JsTokenKind.This,
-            "super" => JsTokenKind.Super,
-            "class" => JsTokenKind.Class,
-            "extends" => JsTokenKind.Extends,
-            "static" => JsTokenKind.Static,
-            "typeof" => JsTokenKind.Typeof,
-            "instanceof" => JsTokenKind.Instanceof,
-            "in" => JsTokenKind.In,
-            "of" => JsTokenKind.Of,
-            "delete" => JsTokenKind.Delete,
-            "void" => JsTokenKind.Void,
-            "true" => JsTokenKind.True,
-            "false" => JsTokenKind.False,
-            "null" => JsTokenKind.Null,
-            "async" => JsTokenKind.Async,
-            "await" => JsTokenKind.Await,
-            "yield" => JsTokenKind.Yield,
-            "import" => JsTokenKind.Import,
-            _ => JsTokenKind.Identifier,
-        };
+        _pos = pos;
+        var span = src.AsSpan(startPos, pos - startPos);
 
-        return new JsToken(kind, text, 0, null, line, col, sawNewline);
+        // Match keywords directly on ReadOnlySpan<char> (zero allocation!)
+        JsTokenKind kind;
+        string text;
+        switch (span.Length)
+        {
+            case 2:
+                if (span.SequenceEqual("if")) { kind = JsTokenKind.If; text = "if"; }
+                else if (span.SequenceEqual("in")) { kind = JsTokenKind.In; text = "in"; }
+                else if (span.SequenceEqual("do")) { kind = JsTokenKind.Do; text = "do"; }
+                else if (span.SequenceEqual("of")) { kind = JsTokenKind.Of; text = "of"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 3:
+                if (span.SequenceEqual("var")) { kind = JsTokenKind.Var; text = "var"; }
+                else if (span.SequenceEqual("let")) { kind = JsTokenKind.Let; text = "let"; }
+                else if (span.SequenceEqual("for")) { kind = JsTokenKind.For; text = "for"; }
+                else if (span.SequenceEqual("new")) { kind = JsTokenKind.New; text = "new"; }
+                else if (span.SequenceEqual("try")) { kind = JsTokenKind.Try; text = "try"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 4:
+                if (span.SequenceEqual("this")) { kind = JsTokenKind.This; text = "this"; }
+                else if (span.SequenceEqual("true")) { kind = JsTokenKind.True; text = "true"; }
+                else if (span.SequenceEqual("null")) { kind = JsTokenKind.Null; text = "null"; }
+                else if (span.SequenceEqual("else")) { kind = JsTokenKind.Else; text = "else"; }
+                else if (span.SequenceEqual("case")) { kind = JsTokenKind.Case; text = "case"; }
+                else if (span.SequenceEqual("void")) { kind = JsTokenKind.Void; text = "void"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 5:
+                if (span.SequenceEqual("const")) { kind = JsTokenKind.Const; text = "const"; }
+                else if (span.SequenceEqual("false")) { kind = JsTokenKind.False; text = "false"; }
+                else if (span.SequenceEqual("throw")) { kind = JsTokenKind.Throw; text = "throw"; }
+                else if (span.SequenceEqual("catch")) { kind = JsTokenKind.Catch; text = "catch"; }
+                else if (span.SequenceEqual("break")) { kind = JsTokenKind.Break; text = "break"; }
+                else if (span.SequenceEqual("while")) { kind = JsTokenKind.While; text = "while"; }
+                else if (span.SequenceEqual("class")) { kind = JsTokenKind.Class; text = "class"; }
+                else if (span.SequenceEqual("super")) { kind = JsTokenKind.Super; text = "super"; }
+                else if (span.SequenceEqual("async")) { kind = JsTokenKind.Async; text = "async"; }
+                else if (span.SequenceEqual("await")) { kind = JsTokenKind.Await; text = "await"; }
+                else if (span.SequenceEqual("yield")) { kind = JsTokenKind.Yield; text = "yield"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 6:
+                if (span.SequenceEqual("return")) { kind = JsTokenKind.Return; text = "return"; }
+                else if (span.SequenceEqual("typeof")) { kind = JsTokenKind.Typeof; text = "typeof"; }
+                else if (span.SequenceEqual("switch")) { kind = JsTokenKind.Switch; text = "switch"; }
+                else if (span.SequenceEqual("delete")) { kind = JsTokenKind.Delete; text = "delete"; }
+                else if (span.SequenceEqual("static")) { kind = JsTokenKind.Static; text = "static"; }
+                else if (span.SequenceEqual("import")) { kind = JsTokenKind.Import; text = "import"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 7:
+                if (span.SequenceEqual("default")) { kind = JsTokenKind.Default; text = "default"; }
+                else if (span.SequenceEqual("finally")) { kind = JsTokenKind.Finally; text = "finally"; }
+                else if (span.SequenceEqual("extends")) { kind = JsTokenKind.Extends; text = "extends"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 8:
+                if (span.SequenceEqual("function")) { kind = JsTokenKind.Function; text = "function"; }
+                else if (span.SequenceEqual("continue")) { kind = JsTokenKind.Continue; text = "continue"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            case 10:
+                if (span.SequenceEqual("instanceof")) { kind = JsTokenKind.Instanceof; text = "instanceof"; }
+                else { kind = JsTokenKind.Identifier; text = InternSpan(span); }
+                break;
+            default:
+                kind = JsTokenKind.Identifier;
+                text = InternSpan(span);
+                break;
+        }
+
+        return new JsToken(kind, text, 0, null, startPos, pos, sawNewline);
     }
 
-    private JsToken ReadOperator(int line, int col, bool sawNewline)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private string InternSpan(ReadOnlySpan<char> span)
     {
-        var ch = Advance();
+        var lookup = _identIntern.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (lookup.TryGetValue(span, out var existing))
+        {
+            return existing;
+        }
+
+        var str = span.ToString();
+        if (_identIntern.Count < 16384)
+        {
+            _identIntern[str] = str;
+        }
+
+        return str;
+    }
+
+    private JsToken ReadOperator(int startPos, bool sawNewline)
+    {
+        var ch = _source[_pos++];
         switch (ch)
         {
             case '(': return Tok(JsTokenKind.LParen, "(");
@@ -745,8 +1060,7 @@ internal sealed class JsLexer
             case '.':
                 if (Peek() == '.' && Peek(1) == '.')
                 {
-                    Advance();
-                    Advance();
+                    _pos += 2;
                     return Tok(JsTokenKind.Spread, "...");
                 }
 
@@ -755,10 +1069,10 @@ internal sealed class JsLexer
             case '?':
                 if (Peek() == '?')
                 {
-                    Advance();
+                    _pos++;
                     if (Peek() == '=')
                     {
-                        Advance();
+                        _pos++;
                         return Tok(JsTokenKind.NullishAssign, "??=");
                     }
 
@@ -767,47 +1081,47 @@ internal sealed class JsLexer
 
                 if (Peek() == '.' && !char.IsAsciiDigit(Peek(1)))
                 {
-                    Advance();
+                    _pos++;
                     return Tok(JsTokenKind.OptionalChain, "?.");
                 }
 
                 return Tok(JsTokenKind.Question, "?");
 
             case '+':
-                if (Peek() == '+') { Advance(); return Tok(JsTokenKind.PlusPlus, "++"); }
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.PlusAssign, "+="); }
+                if (Peek() == '+') { _pos++; return Tok(JsTokenKind.PlusPlus, "++"); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.PlusAssign, "+="); }
                 return Tok(JsTokenKind.Plus, "+");
 
             case '-':
-                if (Peek() == '-') { Advance(); return Tok(JsTokenKind.MinusMinus, "--"); }
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.MinusAssign, "-="); }
+                if (Peek() == '-') { _pos++; return Tok(JsTokenKind.MinusMinus, "--"); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.MinusAssign, "-="); }
                 return Tok(JsTokenKind.Minus, "-");
 
             case '*':
                 if (Peek() == '*')
                 {
-                    Advance();
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.StarStarAssign, "**="); }
+                    _pos++;
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.StarStarAssign, "**="); }
                     return Tok(JsTokenKind.StarStar, "**");
                 }
 
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.StarAssign, "*="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.StarAssign, "*="); }
                 return Tok(JsTokenKind.Star, "*");
 
             case '/':
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.SlashAssign, "/="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.SlashAssign, "/="); }
                 return Tok(JsTokenKind.Slash, "/");
 
             case '%':
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.PercentAssign, "%="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.PercentAssign, "%="); }
                 return Tok(JsTokenKind.Percent, "%");
 
             case '=':
-                if (Peek() == '>') { Advance(); return Tok(JsTokenKind.Arrow, "=>"); }
+                if (Peek() == '>') { _pos++; return Tok(JsTokenKind.Arrow, "=>"); }
                 if (Peek() == '=')
                 {
-                    Advance();
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.StrictEq, "==="); }
+                    _pos++;
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.StrictEq, "==="); }
                     return Tok(JsTokenKind.Eq, "==");
                 }
 
@@ -816,8 +1130,8 @@ internal sealed class JsLexer
             case '!':
                 if (Peek() == '=')
                 {
-                    Advance();
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.StrictNeq, "!=="); }
+                    _pos++;
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.StrictNeq, "!=="); }
                     return Tok(JsTokenKind.Neq, "!=");
                 }
 
@@ -826,71 +1140,75 @@ internal sealed class JsLexer
             case '<':
                 if (Peek() == '<')
                 {
-                    Advance();
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.ShlAssign, "<<="); }
+                    _pos++;
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.ShlAssign, "<<="); }
                     return Tok(JsTokenKind.Shl, "<<");
                 }
 
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.Lte, "<="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.Lte, "<="); }
                 return Tok(JsTokenKind.Lt, "<");
 
             case '>':
                 if (Peek() == '>')
                 {
-                    Advance();
+                    _pos++;
                     if (Peek() == '>')
                     {
-                        Advance();
-                        if (Peek() == '=') { Advance(); return Tok(JsTokenKind.UShrAssign, ">>>="); }
+                        _pos++;
+                        if (Peek() == '=') { _pos++; return Tok(JsTokenKind.UShrAssign, ">>>="); }
                         return Tok(JsTokenKind.UShr, ">>>");
                     }
 
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.ShrAssign, ">>="); }
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.ShrAssign, ">>="); }
                     return Tok(JsTokenKind.Shr, ">>");
                 }
 
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.Gte, ">="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.Gte, ">="); }
                 return Tok(JsTokenKind.Gt, ">");
 
             case '&':
                 if (Peek() == '&')
                 {
-                    Advance();
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.AndAssign, "&&="); }
+                    _pos++;
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.AndAssign, "&&="); }
                     return Tok(JsTokenKind.And, "&&");
                 }
 
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.BitAndAssign, "&="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.BitAndAssign, "&="); }
                 return Tok(JsTokenKind.BitAnd, "&");
 
             case '|':
                 if (Peek() == '|')
                 {
-                    Advance();
-                    if (Peek() == '=') { Advance(); return Tok(JsTokenKind.OrAssign, "||="); }
+                    _pos++;
+                    if (Peek() == '=') { _pos++; return Tok(JsTokenKind.OrAssign, "||="); }
                     return Tok(JsTokenKind.Or, "||");
                 }
 
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.BitOrAssign, "|="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.BitOrAssign, "|="); }
                 return Tok(JsTokenKind.BitOr, "|");
 
             case '^':
-                if (Peek() == '=') { Advance(); return Tok(JsTokenKind.BitXorAssign, "^="); }
+                if (Peek() == '=') { _pos++; return Tok(JsTokenKind.BitXorAssign, "^="); }
                 return Tok(JsTokenKind.BitXor, "^");
 
             default:
                 return Tok(JsTokenKind.Identifier, ch.ToString());
         }
 
-        JsToken Tok(JsTokenKind k, string t) => new(k, t, 0, null, line, col, sawNewline);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        JsToken Tok(JsTokenKind k, string t) => new(k, t, 0, null, startPos, _pos, sawNewline);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsIdentStart(char ch) =>
-        char.IsLetter(ch) || ch == '_' || ch == '$';
+        (uint)(ch - 'a') <= 25u || (uint)(ch - 'A') <= 25u || ch == '_' || ch == '$' || (ch >= 128 && char.IsLetter(ch));
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsIdentPart(char ch) =>
-        char.IsLetterOrDigit(ch) || ch == '_' || ch == '$';
+        (uint)(ch - 'a') <= 25u || (uint)(ch - 'A') <= 25u || (uint)(ch - '0') <= 9u || ch == '_' || ch == '$' || (ch >= 128 && char.IsLetterOrDigit(ch));
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsHexDigit(char ch) =>
-        char.IsAsciiDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        (uint)(ch - '0') <= 9u || (uint)(ch - 'a') <= 5u || (uint)(ch - 'A') <= 5u;
 }

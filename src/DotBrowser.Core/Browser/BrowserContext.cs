@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using DotBrowser.Core.JavaScript;
 using DotBrowser.Core.Network;
 
 namespace DotBrowser.Core.Browser;
@@ -23,6 +24,7 @@ public sealed class BrowserOptions
     public string? ProxyUrl { get; set; }
     public HashSet<string> BlockedResourceTypes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public TlsOptions Tls { get; set; } = new();
+    public bool AutoLoadImages { get; set; }
 }
 
 public sealed class BrowserContext : IDisposable
@@ -39,6 +41,7 @@ public sealed class BrowserContext : IDisposable
     public CookieStore Cookies { get; }
     public HstsStore Hsts { get; }
     public BrowserNetworkClient Network { get; }
+    public JsCompiledScriptCache ScriptCache { get; } = new();
 
     public IReadOnlyList<BrowserPage> Pages
     {
@@ -310,6 +313,7 @@ public sealed class BrowserContext : IDisposable
         {
             page.Release();
         }
+        ScriptCache.Clear();
         Network.Dispose();
     }
 }

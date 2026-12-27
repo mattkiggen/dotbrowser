@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 
@@ -25,6 +26,12 @@ internal readonly struct HtmlToken
 
 internal sealed class HtmlTokenizer
 {
+    private static readonly SearchValues<char> TextStopChars = SearchValues.Create("<&\r");
+    private static readonly SearchValues<char> DoubleQuoteStopChars = SearchValues.Create("\"&\r");
+    private static readonly SearchValues<char> SingleQuoteStopChars = SearchValues.Create("'&\r");
+    private static readonly SearchValues<char> RawStopCr = SearchValues.Create("\r");
+    private static readonly SearchValues<char> RawStopCrAmp = SearchValues.Create("&\r");
+
     private readonly string _input;
     private readonly int _length;
     private int _pos;
@@ -166,8 +173,28 @@ internal sealed class HtmlTokenizer
             }
             else
             {
-                textBuffer.Append(ch);
-                _pos++;
+                var nextStop = _input.AsSpan(_pos).IndexOfAny(TextStopChars);
+                if (nextStop < 0)
+                {
+                    if (textBuffer.Length == 0)
+                    {
+                        tokens.Add(new HtmlToken
+                        {
+                            Kind = HtmlTokenKind.Text,
+                            Text = _pos == 0 ? _input : _input[_pos..]
+                        });
+                    }
+                    else
+                    {
+                        textBuffer.Append(_input, _pos, _length - _pos);
+                    }
+                    _pos = _length;
+                }
+                else
+                {
+                    textBuffer.Append(_input, _pos, nextStop);
+                    _pos += nextStop;
+                }
             }
         }
 
@@ -316,7 +343,7 @@ internal sealed class HtmlTokenizer
         {
             _pos++;
         }
-        var tagName = _input[nameStart.._pos].ToLowerInvariant();
+        var tagName = SliceLowerAscii(nameStart, _pos);
         List<KeyValuePair<string, string>>? attrs = null;
         var selfClosing = false;
 
@@ -357,7 +384,7 @@ internal sealed class HtmlTokenizer
                 _pos++;
                 continue;
             }
-            var attrName = _input[attrNameStart.._pos].ToLowerInvariant();
+            var attrName = SliceLowerAscii(attrNameStart, _pos);
             SkipWhitespace();
 
             var attrValue = string.Empty;
@@ -401,11 +428,21 @@ internal sealed class HtmlTokenizer
             return string.Empty;
         }
         var ch = _input[_pos];
-        var sb = new StringBuilder();
         if (ch is '"' or '\'')
         {
             var quote = ch;
             _pos++;
+            var start = _pos;
+            var stopSet = quote == '"' ? DoubleQuoteStopChars : SingleQuoteStopChars;
+            var span = _input.AsSpan(_pos);
+            var idx = span.IndexOfAny(stopSet);
+            if (idx >= 0 && span[idx] == quote)
+            {
+                var fast = _input.Substring(_pos, idx);
+                _pos += idx + 1;
+                return fast;
+            }
+            var sb = new StringBuilder();
             while (_pos < _length && _input[_pos] != quote)
             {
                 if (_input[_pos] == '&')
@@ -435,19 +472,39 @@ internal sealed class HtmlTokenizer
         }
 
         // Unquoted attribute value
+        var uStart = _pos;
+        var hasEntity = false;
         while (_pos < _length && !IsHtmlWhitespace(_input[_pos]) && _input[_pos] != '>')
         {
             if (_input[_pos] == '&')
             {
-                sb.Append(ReadEntity(inAttribute: true));
+                hasEntity = true;
+                break;
+            }
+            _pos++;
+        }
+        if (!hasEntity)
+        {
+            return _pos == uStart ? string.Empty : _input[uStart.._pos];
+        }
+        var uSb = new StringBuilder();
+        if (_pos > uStart)
+        {
+            uSb.Append(_input, uStart, _pos - uStart);
+        }
+        while (_pos < _length && !IsHtmlWhitespace(_input[_pos]) && _input[_pos] != '>')
+        {
+            if (_input[_pos] == '&')
+            {
+                uSb.Append(ReadEntity(inAttribute: true));
             }
             else
             {
-                sb.Append(_input[_pos]);
+                uSb.Append(_input[_pos]);
                 _pos++;
             }
         }
-        return sb.ToString();
+        return uSb.ToString();
     }
 
     private HtmlToken ReadEndTag()
@@ -458,7 +515,7 @@ internal sealed class HtmlTokenizer
         {
             _pos++;
         }
-        var tagName = _input[nameStart.._pos].ToLowerInvariant();
+        var tagName = SliceLowerAscii(nameStart, _pos);
         while (_pos < _length && _input[_pos] != '>')
         {
             _pos++;
@@ -476,30 +533,44 @@ internal sealed class HtmlTokenizer
 
     private string ReadRawText(string tagName, bool decodeEntities)
     {
-        var sb = new StringBuilder();
-        while (_pos < _length)
-        {
-            if (_input[_pos] == '<' && _pos + 2 + tagName.Length <= _length && _input[_pos + 1] == '/')
-            {
-                var matches = true;
-                for (var i = 0; i < tagName.Length; i++)
-                {
-                    if (char.ToLowerInvariant(_input[_pos + 2 + i]) != tagName[i])
-                    {
-                        matches = false;
-                        break;
-                    }
-                }
-                if (matches)
-                {
-                    var afterPos = _pos + 2 + tagName.Length;
-                    if (afterPos >= _length || IsHtmlWhitespace(_input[afterPos]) || _input[afterPos] == '>' || _input[afterPos] == '/')
-                    {
-                        break;
-                    }
-                }
-            }
+        var start = _pos;
+        var closeToken = "</" + tagName;
+        var end = _length;
+        var searchPos = _pos;
 
+        while (searchPos < _length)
+        {
+            var idx = _input.IndexOf(closeToken, searchPos, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                break;
+            }
+            var afterPos = idx + closeToken.Length;
+            if (afterPos >= _length || IsHtmlWhitespace(_input[afterPos]) || _input[afterPos] == '>' || _input[afterPos] == '/')
+            {
+                end = idx;
+                break;
+            }
+            searchPos = afterPos;
+        }
+
+        if (end == start)
+        {
+            return string.Empty;
+        }
+
+        var rawSpan = _input.AsSpan(start, end - start);
+        var needsProcessing = rawSpan.IndexOfAny(decodeEntities ? RawStopCrAmp : RawStopCr) >= 0;
+        if (!needsProcessing)
+        {
+            _pos = end;
+            return _input.Substring(start, end - start);
+        }
+
+        var sb = new StringBuilder(end - start);
+        _pos = start;
+        while (_pos < end)
+        {
             if (decodeEntities && _input[_pos] == '&')
             {
                 sb.Append(ReadEntity(inAttribute: false));
@@ -508,18 +579,40 @@ internal sealed class HtmlTokenizer
             {
                 sb.Append('\n');
                 _pos++;
-                if (_pos < _length && _input[_pos] == '\n')
+                if (_pos < end && _input[_pos] == '\n')
                 {
                     _pos++;
                 }
             }
             else
             {
-                sb.Append(_input[_pos]);
-                _pos++;
+                var stop = _input.AsSpan(_pos, end - _pos).IndexOfAny(decodeEntities ? RawStopCrAmp : RawStopCr);
+                if (stop < 0)
+                {
+                    sb.Append(_input, _pos, end - _pos);
+                    _pos = end;
+                }
+                else
+                {
+                    sb.Append(_input, _pos, stop);
+                    _pos += stop;
+                }
             }
         }
         return sb.ToString();
+    }
+
+    private string SliceLowerAscii(int start, int end)
+    {
+        for (var i = start; i < end; i++)
+        {
+            var c = _input[i];
+            if (c >= 'A' && c <= 'Z')
+            {
+                return _input[start..end].ToLowerInvariant();
+            }
+        }
+        return _input[start..end];
     }
 
     private string ReadEntity(bool inAttribute)

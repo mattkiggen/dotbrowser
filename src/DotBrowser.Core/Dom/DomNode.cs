@@ -17,6 +17,7 @@ public abstract class DomNode
 {
     private readonly List<DomNode> _childNodes = [];
     private DomDocument? _ownerDocument;
+    internal int ChildIndex = -1;
 
     protected DomNode(DomDocument? ownerDocument)
     {
@@ -55,12 +56,18 @@ public abstract class DomNode
     {
         get
         {
-            if (ParentNode is null)
+            var parent = ParentNode;
+            if (parent is null)
             {
                 return null;
             }
-            var siblings = ParentNode._childNodes;
-            var index = siblings.IndexOf(this);
+            var siblings = parent._childNodes;
+            var index = ChildIndex;
+            if ((uint)index >= (uint)siblings.Count || !ReferenceEquals(siblings[index], this))
+            {
+                index = siblings.IndexOf(this);
+                ChildIndex = index;
+            }
             return index > 0 ? siblings[index - 1] : null;
         }
     }
@@ -69,13 +76,27 @@ public abstract class DomNode
     {
         get
         {
-            if (ParentNode is null)
+            var parent = ParentNode;
+            if (parent is null)
             {
                 return null;
             }
-            var siblings = ParentNode._childNodes;
-            var index = siblings.IndexOf(this);
+            var siblings = parent._childNodes;
+            var index = ChildIndex;
+            if ((uint)index >= (uint)siblings.Count || !ReferenceEquals(siblings[index], this))
+            {
+                index = siblings.IndexOf(this);
+                ChildIndex = index;
+            }
             return index >= 0 && index + 1 < siblings.Count ? siblings[index + 1] : null;
+        }
+    }
+
+    private void UpdateChildIndices(int startIndex)
+    {
+        for (var i = startIndex; i < _childNodes.Count; i++)
+        {
+            _childNodes[i].ChildIndex = i;
         }
     }
 
@@ -144,10 +165,13 @@ public abstract class DomNode
         }
         child.ParentNode?.RemoveChild(child);
         child.ParentNode = this;
-        if (OwnerDocument is not null)
+        var doc = OwnerDocument;
+        if (doc is not null)
         {
-            child.SetOwnerDocumentRecursive(OwnerDocument);
+            child.SetOwnerDocumentRecursive(doc);
+            doc.InvalidateIdIndex();
         }
+        child.ChildIndex = _childNodes.Count;
         _childNodes.Add(child);
         return child;
     }
@@ -189,30 +213,44 @@ public abstract class DomNode
             {
                 refIndex--;
             }
+            _childNodes.Insert(refIndex, newChild);
+            UpdateChildIndices(Math.Min(oldIndex, refIndex));
+            OwnerDocument?.InvalidateIdIndex();
+            return newChild;
         }
         else
         {
             newChild.ParentNode?.RemoveChild(newChild);
             newChild.ParentNode = this;
-            if (OwnerDocument is not null)
+            var doc = OwnerDocument;
+            if (doc is not null)
             {
-                newChild.SetOwnerDocumentRecursive(OwnerDocument);
+                newChild.SetOwnerDocumentRecursive(doc);
+                doc.InvalidateIdIndex();
             }
         }
         _childNodes.Insert(refIndex, newChild);
+        UpdateChildIndices(refIndex);
         return newChild;
     }
 
     public DomNode RemoveChild(DomNode child)
     {
         ArgumentNullException.ThrowIfNull(child);
-        var index = _childNodes.IndexOf(child);
+        var index = child.ChildIndex;
+        if ((uint)index >= (uint)_childNodes.Count || !ReferenceEquals(_childNodes[index], child))
+        {
+            index = _childNodes.IndexOf(child);
+        }
         if (index < 0)
         {
             throw new InvalidOperationException("Node is not a child of this node.");
         }
         _childNodes.RemoveAt(index);
         child.ParentNode = null;
+        child.ChildIndex = -1;
+        UpdateChildIndices(index);
+        OwnerDocument?.InvalidateIdIndex();
         return child;
     }
 
@@ -244,15 +282,20 @@ public abstract class DomNode
         for (var i = 0; i < _childNodes.Count; i++)
         {
             _childNodes[i].ParentNode = null;
+            _childNodes[i].ChildIndex = -1;
         }
         _childNodes.Clear();
+        OwnerDocument?.InvalidateIdIndex();
     }
 
     internal void AppendChildFast(DomNode child)
     {
         child.ParentNode = this;
+        child.ChildIndex = _childNodes.Count;
         _childNodes.Add(child);
     }
+
+    internal List<DomNode> InternalChildNodes => _childNodes;
 
     private void SetOwnerDocumentRecursive(DomDocument owner)
     {
@@ -352,6 +395,10 @@ public sealed class DomTokenList : IReadOnlyList<string>
         {
             return false;
         }
+        if (string.Equals(_attributeName, "class", StringComparison.OrdinalIgnoreCase))
+        {
+            return _element.HasClass(token.AsSpan());
+        }
         return ReadTokens().Contains(token, StringComparer.Ordinal);
     }
 
@@ -435,6 +482,9 @@ public sealed class DomTokenList : IReadOnlyList<string>
 public sealed class DomElement : DomNode
 {
     private readonly Dictionary<string, string> _attributes = new(StringComparer.OrdinalIgnoreCase);
+    private string? _className;
+    private string? _id;
+    private DomTokenList? _classList;
     private string? _valueOverride;
     private bool? _checkedOverride;
     private bool? _disabledOverride;
@@ -445,7 +495,6 @@ public sealed class DomElement : DomNode
         ArgumentException.ThrowIfNullOrEmpty(tagName);
         TagName = tagName.ToLowerInvariant();
         UpperTagName = TagName.ToUpperInvariant();
-        ClassList = new DomTokenList(this, "class");
     }
 
     public override DomNodeType NodeType => DomNodeType.Element;
@@ -454,7 +503,71 @@ public sealed class DomElement : DomNode
     public string UpperTagName { get; }
     public Dictionary<string, string> Attributes => _attributes;
 
-    public DomTokenList ClassList { get; }
+    public DomTokenList ClassList => _classList ??= new DomTokenList(this, "class");
+
+    internal string? RawClass => _className;
+    internal string? RawId => _id;
+
+    public bool HasClass(ReadOnlySpan<char> className)
+    {
+        var raw = _className;
+        if (raw is null || className.IsEmpty || className.Length > raw.Length)
+        {
+            return false;
+        }
+        var span = raw.AsSpan();
+        var targetLen = className.Length;
+        if (span.Length == targetLen)
+        {
+            return span.SequenceEqual(className);
+        }
+        var offset = 0;
+        var limit = span.Length - targetLen;
+        while (offset <= limit)
+        {
+            var idx = span.Slice(offset).IndexOf(className, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                return false;
+            }
+            var pos = offset + idx;
+            var leftOk = pos == 0 || span[pos - 1] <= ' ';
+            var rightIdx = pos + targetLen;
+            var rightOk = rightIdx == span.Length || span[rightIdx] <= ' ';
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+            offset = pos + 1;
+        }
+        return false;
+    }
+
+    internal void SetAttributeParsed(string lowerKey, string value)
+    {
+        if (_attributes.TryAdd(lowerKey, value))
+        {
+            if (lowerKey == "class")
+            {
+                _className = string.IsNullOrEmpty(value) ? null : value;
+            }
+            else if (lowerKey == "id")
+            {
+                _id = string.IsNullOrEmpty(value) ? null : value;
+            }
+        }
+    }
+
+    internal bool TryGetRawClass(out string raw)
+    {
+        if (_className is { Length: > 0 } c)
+        {
+            raw = c;
+            return true;
+        }
+        raw = string.Empty;
+        return false;
+    }
 
     public DomDocument? ContentDocument { get; set; }
     public DomDocumentFragment? ShadowRoot { get; set; }
@@ -462,13 +575,13 @@ public sealed class DomElement : DomNode
 
     public string Id
     {
-        get => GetAttribute("id") ?? string.Empty;
+        get => _id ?? string.Empty;
         set => SetAttribute("id", value);
     }
 
     public string ClassName
     {
-        get => GetAttribute("class") ?? string.Empty;
+        get => _className ?? string.Empty;
         set => SetAttribute("class", value);
     }
 
@@ -487,7 +600,18 @@ public sealed class DomElement : DomNode
         {
             return;
         }
-        _attributes[name.ToLowerInvariant()] = value ?? string.Empty;
+        var key = IsAllLowerAscii(name) ? name : name.ToLowerInvariant();
+        var val = value ?? string.Empty;
+        _attributes[key] = val;
+        if (key == "id")
+        {
+            _id = val.Length == 0 ? null : val;
+            OwnerDocument?.InvalidateIdIndex();
+        }
+        else if (key == "class")
+        {
+            _className = val.Length == 0 ? null : val;
+        }
     }
 
     public void RemoveAttribute(string name)
@@ -496,7 +620,31 @@ public sealed class DomElement : DomNode
         {
             return;
         }
-        _attributes.Remove(name);
+        if (_attributes.Remove(name))
+        {
+            if (string.Equals(name, "id", StringComparison.OrdinalIgnoreCase))
+            {
+                _id = null;
+                OwnerDocument?.InvalidateIdIndex();
+            }
+            else if (string.Equals(name, "class", StringComparison.OrdinalIgnoreCase))
+            {
+                _className = null;
+            }
+        }
+    }
+
+    private static bool IsAllLowerAscii(string s)
+    {
+        for (var i = 0; i < s.Length; i++)
+        {
+            var c = s[i];
+            if (c >= 'A' && c <= 'Z')
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     public bool HasAttribute(string name)
@@ -732,6 +880,8 @@ public sealed class DomElement : DomNode
         {
             clone._attributes[kv.Key] = kv.Value;
         }
+        clone._className = _className;
+        clone._id = _id;
         clone._valueOverride = _valueOverride;
         clone._checkedOverride = _checkedOverride;
         clone._disabledOverride = _disabledOverride;
@@ -849,10 +999,80 @@ public sealed class DomDocumentFragment : DomNode
 
 public sealed class DomDocument : DomNode
 {
+    private Dictionary<string, DomElement>? _idIndex;
+    private Dictionary<string, List<DomElement>>? _duplicateIdLists;
+    private bool _idIndexDirty = true;
+
     public DomDocument(string url = "about:blank") : base(null)
     {
         Url = string.IsNullOrEmpty(url) ? "about:blank" : url;
         OwnerDocument = this;
+    }
+
+    internal void InvalidateIdIndex()
+    {
+        _idIndexDirty = true;
+    }
+
+    private void EnsureIdIndex()
+    {
+        if (!_idIndexDirty && _idIndex is not null)
+        {
+            return;
+        }
+        _idIndex ??= new Dictionary<string, DomElement>(StringComparer.Ordinal);
+        _idIndex.Clear();
+        _duplicateIdLists?.Clear();
+        BuildIdIndexRecursive(this, _idIndex);
+        _idIndexDirty = false;
+    }
+
+    private void BuildIdIndexRecursive(DomNode node, Dictionary<string, DomElement> index)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el)
+            {
+                var id = el.RawId;
+                if (!string.IsNullOrEmpty(id))
+                {
+                    if (!index.TryAdd(id, el))
+                    {
+                        _duplicateIdLists ??= new Dictionary<string, List<DomElement>>(StringComparer.Ordinal);
+                        if (!_duplicateIdLists.TryGetValue(id, out var dupList))
+                        {
+                            dupList = [index[id]];
+                            _duplicateIdLists[id] = dupList;
+                        }
+                        dupList.Add(el);
+                    }
+                }
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                BuildIdIndexRecursive(child, index);
+            }
+        }
+    }
+
+    internal void CollectById(string id, List<DomElement> results)
+    {
+        if (string.IsNullOrEmpty(id))
+        {
+            return;
+        }
+        EnsureIdIndex();
+        if (_duplicateIdLists is not null && _duplicateIdLists.TryGetValue(id, out var dupList))
+        {
+            results.AddRange(dupList);
+            return;
+        }
+        if (_idIndex!.TryGetValue(id, out var el))
+        {
+            results.Add(el);
+        }
     }
 
     public string Url { get; set; }
@@ -980,14 +1200,8 @@ public sealed class DomDocument : DomNode
         {
             return null;
         }
-        foreach (var el in DescendantElements())
-        {
-            if (string.Equals(el.GetAttribute("id"), id, StringComparison.Ordinal))
-            {
-                return el;
-            }
-        }
-        return null;
+        EnsureIdIndex();
+        return _idIndex!.TryGetValue(id, out var el) ? el : null;
     }
 
     public IReadOnlyList<DomElement> GetElementsByTagName(string tagName)

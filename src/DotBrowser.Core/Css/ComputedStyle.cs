@@ -567,8 +567,14 @@ public sealed class ComputedStyle
     public float BorderSpacing { get; set; } = 2f;
     public string VerticalAlign { get; set; } = "baseline";
 
-    // Custom properties
-    public Dictionary<string, string> CustomProperties { get; } = new(StringComparer.Ordinal);
+    // Custom properties (lazy / copy-on-write during style resolution)
+    private Dictionary<string, string>? _customProperties;
+    public Dictionary<string, string> CustomProperties => _customProperties ??= new(StringComparer.Ordinal);
+    internal Dictionary<string, string>? RawCustomProperties
+    {
+        get => _customProperties;
+        set => _customProperties = value;
+    }
 
     public bool IsHidden => Display == CssDisplay.None || string.Equals(Visibility, "hidden", StringComparison.OrdinalIgnoreCase);
 
@@ -585,7 +591,7 @@ public sealed class ComputedStyle
         var key = kebabName.Trim();
         if (key.StartsWith("--", StringComparison.Ordinal))
         {
-            return CustomProperties.TryGetValue(key, out var customVal) ? customVal : string.Empty;
+            return _customProperties is not null && _customProperties.TryGetValue(key, out var customVal) ? customVal : string.Empty;
         }
 
         return key.ToLowerInvariant() switch
@@ -779,6 +785,7 @@ public static class StyleResolver
         """;
 
     private static readonly CssStylesheet UserAgentStylesheet = PrepareUaStylesheet();
+    private static readonly RuleBucketSet UaBuckets = BuildUaBuckets();
 
     private static CssStylesheet PrepareUaStylesheet()
     {
@@ -790,13 +797,150 @@ public static class StyleResolver
         return sheet;
     }
 
+    private static RuleBucketSet BuildUaBuckets()
+    {
+        var buckets = new RuleBucketSet();
+        for (var i = 0; i < UserAgentStylesheet.Rules.Count; i++)
+        {
+            buckets.AddRule(UserAgentStylesheet.Rules[i], i);
+        }
+        return buckets;
+    }
+
+    private readonly struct BucketedSelector
+    {
+        public ParsedSelector Selector { get; init; }
+        public CssRule Rule { get; init; }
+        public int RuleOrder { get; init; }
+    }
+
+    private sealed class RuleBucketSet
+    {
+        public Dictionary<string, List<BucketedSelector>> ById { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<BucketedSelector>> ByClass { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<BucketedSelector>> ByTag { get; } = new(StringComparer.Ordinal);
+        public List<BucketedSelector> Universal { get; } = [];
+
+        public void AddRule(CssRule rule, int ruleOrder)
+        {
+            var selectors = rule.ParsedSelectors;
+            if (selectors is null)
+            {
+                return;
+            }
+            for (var s = 0; s < selectors.Count; s++)
+            {
+                var parsed = selectors[s];
+                if (parsed.Compounds.Count == 0)
+                {
+                    continue;
+                }
+                var entry = new BucketedSelector { Selector = parsed, Rule = rule, RuleOrder = ruleOrder };
+                var rightmost = parsed.Compounds[^1];
+                if (rightmost.Ids.Count > 0)
+                {
+                    AddToDict(ById, rightmost.Ids[0], entry);
+                }
+                else if (rightmost.Classes.Count > 0)
+                {
+                    AddToDict(ByClass, rightmost.Classes[0], entry);
+                }
+                else if (rightmost.TagName is not null)
+                {
+                    AddToDict(ByTag, rightmost.TagName, entry);
+                }
+                else
+                {
+                    Universal.Add(entry);
+                }
+            }
+        }
+
+        private static void AddToDict(Dictionary<string, List<BucketedSelector>> dict, string key, BucketedSelector entry)
+        {
+            if (!dict.TryGetValue(key, out var list))
+            {
+                list = [];
+                dict[key] = list;
+            }
+            list.Add(entry);
+        }
+
+        public void CollectMatching(DomElement element, bool isUa, List<MatchedDeclaration> matched)
+        {
+            if (Universal.Count > 0)
+            {
+                MatchBucket(element, Universal, isUa, matched);
+            }
+            if (ByTag.TryGetValue(element.TagName, out var tagBucket))
+            {
+                MatchBucket(element, tagBucket, isUa, matched);
+            }
+            var id = element.RawId;
+            if (id is not null && ById.TryGetValue(id, out var idBucket))
+            {
+                MatchBucket(element, idBucket, isUa, matched);
+            }
+            if (ByClass.Count > 0 && element.RawClass is { Length: > 0 } rawClass)
+            {
+                var lookup = ByClass.GetAlternateLookup<ReadOnlySpan<char>>();
+                var span = rawClass.AsSpan();
+                var i = 0;
+                var len = span.Length;
+                while (i < len)
+                {
+                    while (i < len && span[i] <= ' ') i++;
+                    if (i >= len) break;
+                    var start = i;
+                    while (i < len && span[i] > ' ') i++;
+                    if (lookup.TryGetValue(span.Slice(start, i - start), out var classBucket))
+                    {
+                        MatchBucket(element, classBucket, isUa, matched);
+                    }
+                }
+            }
+        }
+
+        private static void MatchBucket(DomElement element, List<BucketedSelector> bucket, bool isUa, List<MatchedDeclaration> matched)
+        {
+            for (var i = 0; i < bucket.Count; i++)
+            {
+                var entry = bucket[i];
+                if (!CssSelector.MatchesParsed(element, entry.Selector))
+                {
+                    continue;
+                }
+                var decls = entry.Rule.Declarations;
+                var spec = entry.Selector.Specificity;
+                var ruleOrder = entry.RuleOrder;
+                for (var d = 0; d < decls.Count; d++)
+                {
+                    var decl = decls[d];
+                    var priority = isUa
+                        ? (decl.Important ? 3 : 0)
+                        : (decl.Important ? 4 : 1);
+                    matched.Add(new MatchedDeclaration
+                    {
+                        Property = decl.Property,
+                        Value = decl.Value,
+                        Priority = priority,
+                        Specificity = spec,
+                        RuleOrder = ruleOrder,
+                        DeclOrder = d
+                    });
+                }
+            }
+        }
+    }
+
     private readonly struct MatchedDeclaration
     {
         public string Property { get; init; }
         public string Value { get; init; }
         public int Priority { get; init; } // 0=UA, 1=Author, 2=Inline, 3=UA!imp, 4=Author!imp, 5=Inline!imp
         public CssSpecificity Specificity { get; init; }
-        public int Order { get; init; }
+        public int RuleOrder { get; init; }
+        public int DeclOrder { get; init; }
     }
 
     public static Dictionary<DomElement, ComputedStyle> ComputeStyles(
@@ -808,8 +952,9 @@ public static class StyleResolver
         ArgumentNullException.ThrowIfNull(document);
         var result = new Dictionary<DomElement, ComputedStyle>();
 
-        // Pre-compile active rules for this viewport
-        var authorRules = new List<CssRule>();
+        // Pre-compile and bucket active rules for this viewport
+        var authorBuckets = new RuleBucketSet();
+        var ruleOrder = 0;
         if (stylesheets is not null)
         {
             for (var i = 0; i < stylesheets.Count; i++)
@@ -821,7 +966,7 @@ public static class StyleResolver
                     rule.ParsedSelectors ??= CssSelector.ParseSelectorList(rule.Selector);
                     if (rule.ParsedSelectors.Count > 0)
                     {
-                        authorRules.Add(rule);
+                        authorBuckets.AddRule(rule, ruleOrder++);
                     }
                 }
             }
@@ -832,7 +977,8 @@ public static class StyleResolver
         var rootEl = document.DocumentElement;
         if (rootEl is not null)
         {
-            ComputeElementSubtree(rootEl, parentStyle: null, authorRules, viewportWidth, viewportHeight, viewportWidth, viewportHeight, ref rootFontSize, result);
+            var matchedBuffer = new List<MatchedDeclaration>(32);
+            ComputeElementSubtree(rootEl, parentStyle: null, authorBuckets, matchedBuffer, viewportWidth, viewportHeight, viewportWidth, viewportHeight, ref rootFontSize, result);
         }
 
         return result;
@@ -841,7 +987,8 @@ public static class StyleResolver
     private static void ComputeElementSubtree(
         DomElement element,
         ComputedStyle? parentStyle,
-        List<CssRule> authorRules,
+        RuleBucketSet authorBuckets,
+        List<MatchedDeclaration> matched,
         int viewportWidth,
         int viewportHeight,
         float containingWidth,
@@ -851,7 +998,7 @@ public static class StyleResolver
     {
         var style = new ComputedStyle();
 
-        // 1. Inherit inheritable properties and custom properties from parent
+        // 1. Inherit inheritable properties (custom properties are copy-on-write below)
         if (parentStyle is not null)
         {
             style.Color = parentStyle.Color;
@@ -868,22 +1015,16 @@ public static class StyleResolver
             style.ListStyleType = parentStyle.ListStyleType;
             style.BorderCollapse = parentStyle.BorderCollapse;
             style.BorderSpacing = parentStyle.BorderSpacing;
-
-            foreach (var kv in parentStyle.CustomProperties)
-            {
-                style.CustomProperties[kv.Key] = kv.Value;
-            }
         }
 
-        // 2. Collect matched declarations
-        var matched = new List<MatchedDeclaration>();
-        var order = 0;
-
-        CollectMatchingRules(element, UserAgentStylesheet.Rules, isUa: true, matched, ref order);
-        CollectMatchingRules(element, authorRules, isUa: false, matched, ref order);
+        // 2. Collect matched declarations using bucketed rules
+        matched.Clear();
+        UaBuckets.CollectMatching(element, isUa: true, matched);
+        authorBuckets.CollectMatching(element, isUa: false, matched);
 
         // HTML presentational hints (low author priority)
-        CollectPresentationalHints(element, matched, ref order);
+        var hintOrder = 0;
+        CollectPresentationalHints(element, matched, ref hintOrder);
 
         // Inline style
         var inlineAttr = element.GetAttribute("style");
@@ -899,36 +1040,68 @@ public static class StyleResolver
                     Value = d.Value,
                     Priority = d.Important ? 5 : 2,
                     Specificity = CssSpecificity.Zero,
-                    Order = order++
+                    RuleOrder = int.MaxValue,
+                    DeclOrder = i
                 });
             }
         }
 
-        // 3. Sort by cascade: Priority, then Specificity, then source Order
-        matched.Sort(static (a, b) =>
+        // 3. Sort by cascade: Priority, Specificity, RuleOrder, DeclOrder
+        if (matched.Count > 1)
         {
-            var c = a.Priority.CompareTo(b.Priority);
-            if (c != 0) return c;
-            c = a.Specificity.CompareTo(b.Specificity);
-            if (c != 0) return c;
-            return a.Order.CompareTo(b.Order);
-        });
+            matched.Sort(static (a, b) =>
+            {
+                var c = a.Priority.CompareTo(b.Priority);
+                if (c != 0) return c;
+                c = a.Specificity.CompareTo(b.Specificity);
+                if (c != 0) return c;
+                c = a.RuleOrder.CompareTo(b.RuleOrder);
+                if (c != 0) return c;
+                return a.DeclOrder.CompareTo(b.DeclOrder);
+            });
+        }
 
-        // 4. First pass: apply custom properties (--*)
+        // 4. Copy-on-write custom properties (--*)
+        var hasCustomDecl = false;
         for (var i = 0; i < matched.Count; i++)
         {
-            var m = matched[i];
-            if (m.Property.StartsWith("--", StringComparison.Ordinal))
+            if (matched[i].Property.StartsWith("--", StringComparison.Ordinal))
             {
-                style.CustomProperties[m.Property] = m.Value;
+                hasCustomDecl = true;
+                break;
             }
         }
 
-        // Resolve custom property values that themselves reference var()
-        var keys = new List<string>(style.CustomProperties.Keys);
-        foreach (var key in keys)
+        Dictionary<string, string>? customProps;
+        if (hasCustomDecl)
         {
-            style.CustomProperties[key] = ResolveCustomProperties(style.CustomProperties[key], style.CustomProperties, depth: 0);
+            customProps = parentStyle?.RawCustomProperties is { Count: > 0 } parentProps
+                ? new Dictionary<string, string>(parentProps, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            for (var i = 0; i < matched.Count; i++)
+            {
+                var m = matched[i];
+                if (m.Property.StartsWith("--", StringComparison.Ordinal))
+                {
+                    customProps[m.Property] = m.Value;
+                }
+            }
+            var keys = new List<string>(customProps.Keys);
+            for (var k = 0; k < keys.Count; k++)
+            {
+                var key = keys[k];
+                var rawVal = customProps[key];
+                if (rawVal.Contains("var(", StringComparison.OrdinalIgnoreCase))
+                {
+                    customProps[key] = ResolveCustomProperties(rawVal, customProps, depth: 0);
+                }
+            }
+            style.RawCustomProperties = customProps;
+        }
+        else
+        {
+            customProps = parentStyle?.RawCustomProperties;
+            style.RawCustomProperties = customProps;
         }
 
         // 5. Second pass: apply font-size first so em units resolve correctly
@@ -941,7 +1114,9 @@ public static class StyleResolver
             var m = matched[i];
             if (m.Property == "font-size")
             {
-                var resolved = ResolveCustomProperties(m.Value, style.CustomProperties, 0);
+                var resolved = customProps is not null && m.Value.Contains("var(", StringComparison.OrdinalIgnoreCase)
+                    ? ResolveCustomProperties(m.Value, customProps, 0)
+                    : m.Value;
                 style.FontSize = ParseFontSize(resolved, parentFontSize, rootFontSize, viewportWidth, viewportHeight);
             }
         }
@@ -965,7 +1140,9 @@ public static class StyleResolver
             {
                 continue;
             }
-            var val = ResolveCustomProperties(m.Value, style.CustomProperties, 0);
+            var val = customProps is not null && m.Value.Contains("var(", StringComparison.OrdinalIgnoreCase)
+                ? ResolveCustomProperties(m.Value, customProps, 0)
+                : m.Value;
             if (m.Property == "line-height")
             {
                 hasExplicitLineHeight = true;
@@ -992,65 +1169,12 @@ public static class StyleResolver
         var childContainingHeight = style.Height
             ?? (style.HeightPercent.HasValue ? containingHeight * style.HeightPercent.Value : containingHeight);
 
-        for (var i = 0; i < element.ChildNodes.Count; i++)
+        var children = element.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
         {
-            if (element.ChildNodes[i] is DomElement child)
+            if (children[i] is DomElement child)
             {
-                ComputeElementSubtree(child, style, authorRules, viewportWidth, viewportHeight, childContainingWidth, childContainingHeight, ref rootFontSize, result);
-            }
-        }
-    }
-
-    private static void CollectMatchingRules(
-        DomElement element,
-        List<CssRule> rules,
-        bool isUa,
-        List<MatchedDeclaration> matched,
-        ref int order)
-    {
-        for (var i = 0; i < rules.Count; i++)
-        {
-            var rule = rules[i];
-            var selectors = rule.ParsedSelectors;
-            if (selectors is null)
-            {
-                continue;
-            }
-
-            var hasMatch = false;
-            var bestSpec = CssSpecificity.Zero;
-            for (var s = 0; s < selectors.Count; s++)
-            {
-                var parsed = selectors[s];
-                if (CssSelector.MatchesParsed(element, parsed))
-                {
-                    if (!hasMatch || parsed.Specificity > bestSpec)
-                    {
-                        bestSpec = parsed.Specificity;
-                    }
-                    hasMatch = true;
-                }
-            }
-
-            if (!hasMatch)
-            {
-                continue;
-            }
-
-            for (var d = 0; d < rule.Declarations.Count; d++)
-            {
-                var decl = rule.Declarations[d];
-                var priority = isUa
-                    ? (decl.Important ? 3 : 0)
-                    : (decl.Important ? 4 : 1);
-                matched.Add(new MatchedDeclaration
-                {
-                    Property = decl.Property,
-                    Value = decl.Value,
-                    Priority = priority,
-                    Specificity = bestSpec,
-                    Order = order++
-                });
+                ComputeElementSubtree(child, style, authorBuckets, matched, viewportWidth, viewportHeight, childContainingWidth, childContainingHeight, ref rootFontSize, result);
             }
         }
     }
@@ -1060,12 +1184,12 @@ public static class StyleResolver
         var bgcolor = element.GetAttribute("bgcolor");
         if (!string.IsNullOrWhiteSpace(bgcolor))
         {
-            matched.Add(new MatchedDeclaration { Property = "background-color", Value = bgcolor, Priority = 0, Order = order++ });
+            matched.Add(new MatchedDeclaration { Property = "background-color", Value = bgcolor, Priority = 0, RuleOrder = int.MaxValue - 1, DeclOrder = order++ });
         }
         var align = element.GetAttribute("align");
         if (!string.IsNullOrWhiteSpace(align) && element.TagName != "img")
         {
-            matched.Add(new MatchedDeclaration { Property = "text-align", Value = align, Priority = 0, Order = order++ });
+            matched.Add(new MatchedDeclaration { Property = "text-align", Value = align, Priority = 0, RuleOrder = int.MaxValue - 1, DeclOrder = order++ });
         }
         var widthAttr = element.GetAttribute("width");
         if (!string.IsNullOrWhiteSpace(widthAttr) && element.TagName is "img" or "table" or "td" or "th" or "hr")
@@ -1073,7 +1197,7 @@ public static class StyleResolver
             var val = widthAttr.EndsWith('%') || widthAttr.EndsWith("px", StringComparison.OrdinalIgnoreCase)
                 ? widthAttr
                 : widthAttr + "px";
-            matched.Add(new MatchedDeclaration { Property = "width", Value = val, Priority = 0, Order = order++ });
+            matched.Add(new MatchedDeclaration { Property = "width", Value = val, Priority = 0, RuleOrder = int.MaxValue - 1, DeclOrder = order++ });
         }
         var heightAttr = element.GetAttribute("height");
         if (!string.IsNullOrWhiteSpace(heightAttr) && element.TagName is "img" or "table" or "td" or "th")
@@ -1081,7 +1205,7 @@ public static class StyleResolver
             var val = heightAttr.EndsWith('%') || heightAttr.EndsWith("px", StringComparison.OrdinalIgnoreCase)
                 ? heightAttr
                 : heightAttr + "px";
-            matched.Add(new MatchedDeclaration { Property = "height", Value = val, Priority = 0, Order = order++ });
+            matched.Add(new MatchedDeclaration { Property = "height", Value = val, Priority = 0, RuleOrder = int.MaxValue - 1, DeclOrder = order++ });
         }
     }
 

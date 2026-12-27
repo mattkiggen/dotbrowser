@@ -87,6 +87,31 @@ internal sealed class ParsedSelector
 
 public static class CssSelector
 {
+    private const int MaxSelectorCacheSize = 512;
+    private static readonly Lock SelectorCacheLock = new();
+    private static readonly Dictionary<string, List<ParsedSelector>> SelectorCache = new(StringComparer.Ordinal);
+
+    private static List<ParsedSelector> GetCachedSelectorList(string selector)
+    {
+        lock (SelectorCacheLock)
+        {
+            if (SelectorCache.TryGetValue(selector, out var cached))
+            {
+                return cached;
+            }
+        }
+        var parsed = ParseSelectorList(selector);
+        lock (SelectorCacheLock)
+        {
+            if (SelectorCache.Count >= MaxSelectorCacheSize)
+            {
+                SelectorCache.Clear();
+            }
+            SelectorCache[selector] = parsed;
+        }
+        return parsed;
+    }
+
     public static bool Matches(DomElement element, string selector)
     {
         ArgumentNullException.ThrowIfNull(element);
@@ -94,7 +119,7 @@ public static class CssSelector
         {
             return false;
         }
-        var list = ParseSelectorList(selector);
+        var list = GetCachedSelectorList(selector);
         for (var i = 0; i < list.Count; i++)
         {
             if (MatchesParsed(element, list[i]))
@@ -112,22 +137,33 @@ public static class CssSelector
         {
             return null;
         }
-        var list = ParseSelectorList(selector);
+        var list = GetCachedSelectorList(selector);
         if (list.Count == 0)
         {
             return null;
         }
-        foreach (var el in root.DescendantElements())
+        if (list.Count == 1 && list[0].Compounds.Count == 1)
         {
-            for (var i = 0; i < list.Count; i++)
+            var c = list[0].Compounds[0];
+            if (c.Attributes.Count == 0 && c.PseudoClasses.Count == 0)
             {
-                if (MatchesParsed(el, list[i]))
+                if (c.Ids.Count == 1 && c.Classes.Count == 0 && c.TagName is null)
                 {
-                    return el;
+                    return root is DomDocument doc
+                        ? doc.GetElementById(c.Ids[0])
+                        : FindFirstById(root, c.Ids[0]);
+                }
+                if (c.Classes.Count == 1 && c.Ids.Count == 0 && c.TagName is null)
+                {
+                    return FindFirstByClass(root, c.Classes[0]);
+                }
+                if (c.TagName is not null && c.Ids.Count == 0 && c.Classes.Count == 0 && !c.Universal)
+                {
+                    return FindFirstByTag(root, c.TagName);
                 }
             }
         }
-        return null;
+        return FindFirstMatching(root, list);
     }
 
     public static IReadOnlyList<DomElement> QuerySelectorAll(DomNode root, string selector)
@@ -138,23 +174,176 @@ public static class CssSelector
         {
             return results;
         }
-        var list = ParseSelectorList(selector);
+        var list = GetCachedSelectorList(selector);
         if (list.Count == 0)
         {
             return results;
         }
-        foreach (var el in root.DescendantElements())
+        if (list.Count == 1 && list[0].Compounds.Count == 1)
         {
-            for (var i = 0; i < list.Count; i++)
+            var c = list[0].Compounds[0];
+            if (c.Attributes.Count == 0 && c.PseudoClasses.Count == 0)
             {
-                if (MatchesParsed(el, list[i]))
+                if (c.Ids.Count == 1 && c.Classes.Count == 0 && c.TagName is null && root is DomDocument doc)
                 {
-                    results.Add(el);
-                    break;
+                    doc.CollectById(c.Ids[0], results);
+                    return results;
+                }
+                if (c.Classes.Count == 1 && c.Ids.Count == 0 && c.TagName is null)
+                {
+                    CollectByClass(root, c.Classes[0], results);
+                    return results;
+                }
+                if (c.TagName is not null && c.Ids.Count == 0 && c.Classes.Count == 0 && !c.Universal)
+                {
+                    CollectByTag(root, c.TagName, results);
+                    return results;
                 }
             }
         }
+        CollectMatching(root, list, results);
         return results;
+    }
+
+    private static DomElement? FindFirstById(DomNode node, string id)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el && string.Equals(el.RawId, id, StringComparison.Ordinal))
+            {
+                return el;
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                var found = FindFirstById(child, id);
+                if (found is not null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static DomElement? FindFirstByClass(DomNode node, string cls)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el && el.HasClass(cls.AsSpan()))
+            {
+                return el;
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                var found = FindFirstByClass(child, cls);
+                if (found is not null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static DomElement? FindFirstByTag(DomNode node, string tag)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el && string.Equals(el.TagName, tag, StringComparison.Ordinal))
+            {
+                return el;
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                var found = FindFirstByTag(child, tag);
+                if (found is not null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static DomElement? FindFirstMatching(DomNode node, List<ParsedSelector> list)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el)
+            {
+                for (var s = 0; s < list.Count; s++)
+                {
+                    if (MatchesParsed(el, list[s]))
+                    {
+                        return el;
+                    }
+                }
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                var found = FindFirstMatching(child, list);
+                if (found is not null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void CollectByClass(DomNode node, string cls, List<DomElement> results)
+    {
+        var children = node.InternalChildNodes;
+        var span = cls.AsSpan();
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el && el.HasClass(span))
+            {
+                results.Add(el);
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                CollectByClass(child, cls, results);
+            }
+        }
+    }
+
+    private static void CollectByTag(DomNode node, string tag, List<DomElement> results)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el && string.Equals(el.TagName, tag, StringComparison.Ordinal))
+            {
+                results.Add(el);
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                CollectByTag(child, tag, results);
+            }
+        }
+    }
+
+    private static void CollectMatching(DomNode node, List<ParsedSelector> list, List<DomElement> results)
+    {
+        var children = node.InternalChildNodes;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child is DomElement el)
+            {
+                for (var s = 0; s < list.Count; s++)
+                {
+                    if (MatchesParsed(el, list[s]))
+                    {
+                        results.Add(el);
+                        break;
+                    }
+                }
+            }
+            if (child.InternalChildNodes.Count > 0)
+            {
+                CollectMatching(child, list, results);
+            }
+        }
     }
 
     internal static List<ParsedSelector> ParseSelectorList(string selector, bool allowLeadingCombinator = false)
@@ -249,14 +438,14 @@ public static class CssSelector
 
     private static bool MatchesCompound(DomElement element, CompoundSelector compound)
     {
-        if (compound.TagName is not null && !string.Equals(element.TagName, compound.TagName, StringComparison.OrdinalIgnoreCase))
+        if (compound.TagName is not null && !string.Equals(element.TagName, compound.TagName, StringComparison.Ordinal))
         {
             return false;
         }
 
         for (var i = 0; i < compound.Ids.Count; i++)
         {
-            if (!string.Equals(element.GetAttribute("id"), compound.Ids[i], StringComparison.Ordinal))
+            if (!string.Equals(element.RawId, compound.Ids[i], StringComparison.Ordinal))
             {
                 return false;
             }
@@ -264,7 +453,7 @@ public static class CssSelector
 
         for (var i = 0; i < compound.Classes.Count; i++)
         {
-            if (!element.ClassList.Contains(compound.Classes[i]))
+            if (!element.HasClass(compound.Classes[i].AsSpan()))
             {
                 return false;
             }

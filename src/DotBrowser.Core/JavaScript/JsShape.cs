@@ -28,15 +28,20 @@ public sealed class JsShape
     /// </summary>
     public static readonly JsShape Empty = new(1, [], null);
 
+    private sealed class SingleTransition(string key, WeakReference<JsShape> target)
+    {
+        public readonly string Key = key;
+        public readonly WeakReference<JsShape> Target = target;
+    }
+
     private readonly string[] _keys;
     private readonly Lock _transitionLock = new();
     private Dictionary<string, int>? _slotMap;
 
-    // Compact single-child fast path; promoted to _transitions only when branching >= 2 live children.
+    // Compact transition storage: null, SingleTransition (lock-free read fast path),
+    // or Dictionary<string, WeakReference<JsShape>> when branching >= 2 live children.
     // All child references are weak so unreferenced shapes are reclaimed after navigation / GC.
-    private string? _singleKey;
-    private WeakReference<JsShape>? _singleTarget;
-    private Dictionary<string, WeakReference<JsShape>>? _transitions;
+    private object? _transitionState;
     private int _addsSincePrune;
 
     private JsShape(int shapeId, string[] keys, JsShape? parent)
@@ -116,7 +121,23 @@ public sealed class JsShape
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public JsShape GetOrAddTransition(string key, out int slot)
+    {
+        // Lock-free fast path for single-child transition chains (covers majority of JS objects).
+        var state = Volatile.Read(ref _transitionState);
+        if (state is SingleTransition st &&
+            string.Equals(st.Key, key, StringComparison.Ordinal) &&
+            st.Target.TryGetTarget(out var liveSingleFast))
+        {
+            slot = liveSingleFast._keys.Length - 1;
+            return liveSingleFast;
+        }
+
+        return GetOrAddTransitionSlow(key, out slot);
+    }
+
+    private JsShape GetOrAddTransitionSlow(string key, out int slot)
     {
         if (TryFindSlotNoAlloc(key, out slot))
         {
@@ -125,8 +146,8 @@ public sealed class JsShape
 
         lock (_transitionLock)
         {
-            var transitions = _transitions;
-            if (transitions is not null)
+            var state = _transitionState;
+            if (state is Dictionary<string, WeakReference<JsShape>> transitions)
             {
                 if (transitions.TryGetValue(key, out var weak) && weak.TryGetTarget(out var live))
                 {
@@ -149,31 +170,27 @@ public sealed class JsShape
                 return newShape;
             }
 
-            var singleKey = _singleKey;
-            var singleTarget = _singleTarget;
-            if (singleKey is not null && singleTarget is not null && singleTarget.TryGetTarget(out var liveSingle))
+            if (state is SingleTransition st && st.Target.TryGetTarget(out var liveSingle))
             {
-                if (string.Equals(singleKey, key, StringComparison.Ordinal))
+                if (string.Equals(st.Key, key, StringComparison.Ordinal))
                 {
                     slot = liveSingle._keys.Length - 1;
                     return liveSingle;
                 }
 
                 var next = CreateChild(key, out slot);
-                _transitions = new Dictionary<string, WeakReference<JsShape>>(StringComparer.Ordinal)
+                var dict = new Dictionary<string, WeakReference<JsShape>>(StringComparer.Ordinal)
                 {
-                    [singleKey] = singleTarget,
+                    [st.Key] = st.Target,
                     [key] = new WeakReference<JsShape>(next),
                 };
-                _singleKey = null;
-                _singleTarget = null;
+                Volatile.Write(ref _transitionState, dict);
                 _addsSincePrune = 0;
                 return next;
             }
 
             var first = CreateChild(key, out slot);
-            _singleKey = key;
-            _singleTarget = new WeakReference<JsShape>(first);
+            Volatile.Write(ref _transitionState, new SingleTransition(key, new WeakReference<JsShape>(first)));
             return first;
         }
     }

@@ -10,6 +10,8 @@ internal enum JsOpCode : byte
 
     /// <summary>Push chunk.Constants[A].</summary>
     LoadConst,
+    /// <summary>Parse JSON string in chunk.Constants[A] via runtime.ParseJson and push result.</summary>
+    LoadJsonConst,
     /// <summary>Push JsValue.Undefined.</summary>
     LoadUndefined,
     /// <summary>Push JsValue.Null.</summary>
@@ -87,6 +89,20 @@ internal enum JsOpCode : byte
     IncLocal,
     /// <summary>Increment frame.Cells[A].Value by signed delta B (TypeError if IsConst). Stack effect: 0.</summary>
     IncLocalCell,
+    /// <summary>Add local[B] into local[A] (numeric fast path). Stack effect: 0.</summary>
+    AddLocal,
+    /// <summary>Compare local[A &amp; 0xFFFF] &lt; local[A &gt;&gt; 16]; jump to IP B if true (TickStep on backward jump). Stack effect: 0.</summary>
+    JumpIfLocalLessLocal,
+    /// <summary>Compare local[A &amp; 0xFFFF] &lt; Constants[A &gt;&gt; 16]; jump to IP B if true (TickStep on backward jump). Stack effect: 0.</summary>
+    JumpIfLocalLessConst,
+    /// <summary>Push local[A &amp; 0xFFFF][local[A &gt;&gt; 16]] (fast span path for JsArray + Number). Stack effect: +1.</summary>
+    GetElemLocal,
+    /// <summary>Pop val; store into local[A &amp; 0xFFFF][local[A &gt;&gt; 16]] (fast span path for JsArray + Number). Stack effect: -1.</summary>
+    SetElemLocalPop,
+    /// <summary>Push local[A][GetCaches[B].Key] via PropertyGetCache. Stack effect: +1.</summary>
+    LoadLocalPropIC,
+    /// <summary>Pop val; set local[A][SetCaches[B].Key] = val via PropertySetCache. Stack effect: -1.</summary>
+    SetLocalPropICPop,
     /// <summary>Pop right, pop left; if (left &lt; right) jump to IP A (TickStep on backward jump).</summary>
     JumpIfLess,
     /// <summary>Pop right, pop left; if (left &lt;= right) jump to IP A (TickStep on backward jump).</summary>
@@ -299,29 +315,234 @@ internal readonly record struct JsExceptionHandler(
 
 internal readonly record struct JsUpvalueDesc(bool IsLocal, int Index);
 
+internal sealed class JsLazyCompileState
+{
+    public readonly Lock SyncRoot = new();
+    public Func<JsBytecodeChunk>? CompileAction;
+    public JsBytecodeChunk? CompiledTemplate;
+}
+
 internal sealed class JsBytecodeChunk
 {
-    public required JsInstruction[] Code { get; init; }
-    public required JsValue[] Constants { get; init; }
-    public required object[] FallbackAst { get; init; }
-    public required string[] Names { get; init; }
-    public required JsBytecodeChunk[] NestedChunks { get; init; }
-    public required JsExceptionHandler[] ExceptionHandlers { get; init; }
-    public required PropertyGetCache[] GetCaches { get; init; }
-    public required PropertySetCache[] SetCaches { get; init; }
-    public required GlobalVarCache[] GlobalCaches { get; init; }
-    public required int LocalCount { get; init; }
-    public required int ParamCount { get; init; }
+    private bool _isCompiled = true;
+    private JsLazyCompileState? _lazyState;
+
+    public JsInstruction[] Code { get; internal set; } = [];
+    public JsValue[] Constants { get; internal set; } = [];
+    public object[] FallbackAst { get; internal set; } = [];
+    public string[] Names { get; internal set; } = [];
+    public JsBytecodeChunk[] NestedChunks { get; internal set; } = [];
+    public JsExceptionHandler[] ExceptionHandlers { get; internal set; } = [];
+    public PropertyGetCache[] GetCaches { get; internal set; } = [];
+    public PropertySetCache[] SetCaches { get; internal set; } = [];
+    public GlobalVarCache[] GlobalCaches { get; internal set; } = [];
+    public int LocalCount { get; internal set; }
+    public int ParamCount { get; init; }
     public int DeclaredLength { get; init; }
-    public required JsUpvalueDesc[] UpvalueDescs { get; init; }
-    public required bool[] LocalIsCell { get; init; }
-    public required string[] LocalNames { get; init; }
-    public bool HasLocalCells { get; init; }
+    public int MaxStackDepth { get; internal set; } = 32;
+    public JsUpvalueDesc[] UpvalueDescs { get; init; } = [];
+    public bool[] LocalIsCell { get; internal set; } = [];
+    public string[] LocalNames { get; internal set; } = [];
+    public bool HasLocalCells { get; internal set; }
     public bool HasRestParam { get; init; }
     public bool IsAsync { get; init; }
     public bool IsGenerator { get; init; }
     public bool IsArrow { get; init; }
     public bool IsScript { get; init; }
     public string Name { get; init; } = string.Empty;
-    public bool NeedsArguments { get; init; }
+    public bool NeedsArguments { get; internal set; }
+    public bool IsFastCall { get; internal set; }
+
+    public bool IsCompiled => Volatile.Read(ref _isCompiled);
+
+    internal static JsBytecodeChunk CreateLazy(
+        string name,
+        int paramCount,
+        int declaredLength,
+        JsUpvalueDesc[] upvalueDescs,
+        bool hasRestParam,
+        bool isAsync,
+        bool isGenerator,
+        bool isArrow,
+        Func<JsBytecodeChunk> compileAction)
+    {
+        return new JsBytecodeChunk
+        {
+            _isCompiled = false,
+            _lazyState = new JsLazyCompileState { CompileAction = compileAction },
+            Name = name,
+            ParamCount = paramCount,
+            DeclaredLength = declaredLength,
+            UpvalueDescs = upvalueDescs,
+            HasRestParam = hasRestParam,
+            IsAsync = isAsync,
+            IsGenerator = isGenerator,
+            IsArrow = isArrow,
+            IsScript = false,
+        };
+    }
+
+    internal void EnsureCompiled()
+    {
+        if (Volatile.Read(ref _isCompiled))
+        {
+            return;
+        }
+
+        var state = _lazyState;
+        if (state is null)
+        {
+            return;
+        }
+
+        JsBytecodeChunk template;
+        lock (state.SyncRoot)
+        {
+            if (Volatile.Read(ref _isCompiled))
+            {
+                return;
+            }
+
+            if (state.CompiledTemplate is null)
+            {
+                var action = state.CompileAction!;
+                state.CompiledTemplate = action();
+                state.CompileAction = null; // Release AST / source closure immediately!
+            }
+
+            template = state.CompiledTemplate;
+            ApplyTemplate(template);
+            _lazyState = null;
+            Volatile.Write(ref _isCompiled, true);
+        }
+    }
+
+    private void ApplyTemplate(JsBytecodeChunk template)
+    {
+        Code = template.Code;
+        Constants = template.Constants;
+        FallbackAst = template.FallbackAst;
+        Names = template.Names;
+        ExceptionHandlers = template.ExceptionHandlers;
+        LocalCount = template.LocalCount;
+        MaxStackDepth = template.MaxStackDepth;
+        LocalIsCell = template.LocalIsCell;
+        LocalNames = template.LocalNames;
+        HasLocalCells = template.HasLocalCells;
+        NeedsArguments = template.NeedsArguments;
+        IsFastCall = template.IsFastCall;
+
+        GetCaches = CloneGetCaches(template.GetCaches);
+        SetCaches = CloneSetCaches(template.SetCaches);
+        GlobalCaches = CloneGlobalCaches(template.GlobalCaches);
+        NestedChunks = CloneNestedChunks(template.NestedChunks);
+    }
+
+    /// <summary>
+    /// Creates a per-runtime shallow clone sharing immutable bytecode/constants/names
+    /// while allocating fresh inline caches so compiled scripts can be safely cached
+    /// across navigations in <see cref="JsCompiledScriptCache"/>.
+    /// </summary>
+    internal JsBytecodeChunk CloneForRuntime()
+    {
+        if (!Volatile.Read(ref _isCompiled))
+        {
+            var state = _lazyState;
+            if (state is not null)
+            {
+                return new JsBytecodeChunk
+                {
+                    _isCompiled = false,
+                    _lazyState = state,
+                    Name = Name,
+                    ParamCount = ParamCount,
+                    DeclaredLength = DeclaredLength,
+                    UpvalueDescs = UpvalueDescs,
+                    HasRestParam = HasRestParam,
+                    IsAsync = IsAsync,
+                    IsGenerator = IsGenerator,
+                    IsArrow = IsArrow,
+                    IsScript = IsScript,
+                };
+            }
+        }
+
+        return new JsBytecodeChunk
+        {
+            _isCompiled = true,
+            Code = Code,
+            Constants = Constants,
+            FallbackAst = FallbackAst,
+            Names = Names,
+            NestedChunks = CloneNestedChunks(NestedChunks),
+            ExceptionHandlers = ExceptionHandlers,
+            GetCaches = CloneGetCaches(GetCaches),
+            SetCaches = CloneSetCaches(SetCaches),
+            GlobalCaches = CloneGlobalCaches(GlobalCaches),
+            LocalCount = LocalCount,
+            ParamCount = ParamCount,
+            DeclaredLength = DeclaredLength,
+            MaxStackDepth = MaxStackDepth,
+            UpvalueDescs = UpvalueDescs,
+            LocalIsCell = LocalIsCell,
+            LocalNames = LocalNames,
+            HasLocalCells = HasLocalCells,
+            HasRestParam = HasRestParam,
+            IsAsync = IsAsync,
+            IsGenerator = IsGenerator,
+            IsArrow = IsArrow,
+            IsScript = IsScript,
+            Name = Name,
+            NeedsArguments = NeedsArguments,
+            IsFastCall = IsFastCall,
+        };
+    }
+
+    private static PropertyGetCache[] CloneGetCaches(PropertyGetCache[] src)
+    {
+        if (src.Length == 0) return [];
+        var dst = new PropertyGetCache[src.Length];
+        for (var i = 0; i < src.Length; i++)
+        {
+            dst[i] = new PropertyGetCache(src[i].Key);
+        }
+
+        return dst;
+    }
+
+    private static PropertySetCache[] CloneSetCaches(PropertySetCache[] src)
+    {
+        if (src.Length == 0) return [];
+        var dst = new PropertySetCache[src.Length];
+        for (var i = 0; i < src.Length; i++)
+        {
+            dst[i] = new PropertySetCache(src[i].Key);
+        }
+
+        return dst;
+    }
+
+    private static GlobalVarCache[] CloneGlobalCaches(GlobalVarCache[] src)
+    {
+        if (src.Length == 0) return [];
+        var dst = new GlobalVarCache[src.Length];
+        for (var i = 0; i < src.Length; i++)
+        {
+            dst[i] = new GlobalVarCache(src[i].Name);
+        }
+
+        return dst;
+    }
+
+    private static JsBytecodeChunk[] CloneNestedChunks(JsBytecodeChunk[] src)
+    {
+        if (src.Length == 0) return [];
+        var dst = new JsBytecodeChunk[src.Length];
+        for (var i = 0; i < src.Length; i++)
+        {
+            dst[i] = src[i].CloneForRuntime();
+        }
+
+        return dst;
+    }
 }

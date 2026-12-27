@@ -195,6 +195,7 @@ internal static class BytecodeCompiler
         public List<JsClassMember>? InstanceFields { get; }
         public bool HasSuperClass { get; }
         public bool IsNamedFuncExpr { get; }
+        public JsSourceSlice? SourceSlice { get; }
 
         public int ParamCount { get; set; }
         public bool HasRestParam { get; set; }
@@ -223,7 +224,8 @@ internal static class BytecodeCompiler
             List<JsClassMember>? instanceFields,
             bool hasSuperClass,
             bool isNamedFuncExpr = false,
-            bool isGenerator = false)
+            bool isGenerator = false,
+            JsSourceSlice? sourceSlice = null)
         {
             Parent = parent;
             Name = name;
@@ -237,6 +239,7 @@ internal static class BytecodeCompiler
             InstanceFields = instanceFields;
             HasSuperClass = hasSuperClass;
             IsNamedFuncExpr = isNamedFuncExpr && !isArrow && !string.IsNullOrEmpty(name);
+            SourceSlice = sourceSlice;
 
             RootScope = new LexicalScope(this, enclosingLexical, isScriptTopLevel: isScript, isFunctionRoot: !isScript);
         }
@@ -306,6 +309,11 @@ internal static class BytecodeCompiler
             HoistScopeDeclarations(scriptFn, program);
             DeclareBlockLevelBindings(scriptFn.RootScope, program);
             AnalyzeStatements(scriptFn, scriptFn.RootScope, program);
+        }
+
+        public void AnalyzeStandaloneFunction(FunctionScope fn)
+        {
+            AnalyzeFunction(fn);
         }
 
         private void AnalyzeFunction(FunctionScope fn)
@@ -752,7 +760,8 @@ internal static class BytecodeCompiler
                 instanceFields: null,
                 hasSuperClass: false,
                 isNamedFuncExpr: false,
-                isGenerator: fd.IsGenerator);
+                isGenerator: fd.IsGenerator,
+                sourceSlice: fd.SourceSlice);
             parentFn.ChildFunctions[fd] = child;
             AnalyzeFunction(child);
         }
@@ -769,7 +778,8 @@ internal static class BytecodeCompiler
             List<JsClassMember>? instanceFields,
             bool hasSuperClass,
             bool isNamedFuncExpr,
-            bool isGenerator = false)
+            bool isGenerator = false,
+            JsSourceSlice? sourceSlice = null)
         {
             // Note: do NOT pass isNamedFuncExpr to ctor so fixed param slots are always 0..ParamCount-1!
             // We create CalleeSelf binding lazily after fixed params if needed.
@@ -786,7 +796,8 @@ internal static class BytecodeCompiler
                 instanceFields: instanceFields,
                 hasSuperClass: hasSuperClass,
                 isNamedFuncExpr: isNamedFuncExpr,
-                isGenerator: isGenerator);
+                isGenerator: isGenerator,
+                sourceSlice: sourceSlice);
             return child;
         }
 
@@ -1218,7 +1229,8 @@ internal static class BytecodeCompiler
                         instanceFields: null,
                         hasSuperClass: false,
                         isNamedFuncExpr: !fe.IsArrow && !string.IsNullOrEmpty(fe.Name),
-                        isGenerator: fe.IsGenerator);
+                        isGenerator: fe.IsGenerator,
+                        sourceSlice: fe.SourceSlice);
                     fn.ChildFunctions[fe] = child;
                     AnalyzeFunction(child);
                     break;
@@ -1373,6 +1385,8 @@ internal static class BytecodeCompiler
         private readonly FunctionScope _fn;
         private readonly List<JsInstruction> _code = [];
         private readonly List<JsValue> _constants = [];
+        private readonly Dictionary<string, int> _stringConstMap = new(StringComparer.Ordinal);
+        private readonly Dictionary<long, int> _numberConstMap = new();
         private readonly List<object> _fallbackAst = [];
         private readonly List<string> _names = [];
         private readonly Dictionary<string, int> _nameMap = new(StringComparer.Ordinal);
@@ -1479,9 +1493,14 @@ internal static class BytecodeCompiler
                 }
             }
 
+            var codeArr = _code.Count == 0 ? [] : _code.ToArray();
+            var needsArgs = _fn.NeedsArguments || _fallbackAst.Count > 0;
+            var maxStack = ComputeMaxStackDepth(codeArr);
+            var isFastCall = !_fn.IsScript && !_fn.IsAsync && !_fn.IsGenerator && !hasCells && !_fn.HasRestParam && !needsArgs;
+
             return new JsBytecodeChunk
             {
-                Code = _code.Count == 0 ? [] : [.. _code],
+                Code = codeArr,
                 Constants = _constants.Count == 0 ? [] : [.. _constants],
                 FallbackAst = _fallbackAst.Count == 0 ? [] : [.. _fallbackAst],
                 Names = _names.Count == 0 ? [] : [.. _names],
@@ -1493,6 +1512,7 @@ internal static class BytecodeCompiler
                 LocalCount = localCount,
                 ParamCount = _fn.ParamCount,
                 DeclaredLength = declaredLength,
+                MaxStackDepth = maxStack,
                 UpvalueDescs = upvalueDescs,
                 LocalIsCell = localIsCell,
                 LocalNames = localNames,
@@ -1503,7 +1523,8 @@ internal static class BytecodeCompiler
                 IsArrow = _fn.IsArrow,
                 IsScript = _fn.IsScript,
                 Name = _fn.Name,
-                NeedsArguments = _fn.NeedsArguments || _fallbackAst.Count > 0,
+                NeedsArguments = needsArgs,
+                IsFastCall = isFastCall,
             };
         }
 
@@ -1707,12 +1728,10 @@ internal static class BytecodeCompiler
                 EmitStmt(stmt, _fn.RootScope, needCompletion: false, labels: null);
             }
 
-            // 9. Implicit return undefined
-            if (_code.Count == 0 || _code[^1].Op != JsOpCode.Return)
-            {
-                Emit(JsOpCode.LoadUndefined);
-                Emit(JsOpCode.Return);
-            }
+            // 9. Implicit return undefined (always emit unconditionally because a prior if/switch/loop
+            //    may have marked a forward jump target right after a Return at CurrentIp!)
+            Emit(JsOpCode.LoadUndefined);
+            Emit(JsOpCode.Return);
         }
 
         // =====================================================================
@@ -2369,6 +2388,62 @@ internal static class BytecodeCompiler
                     return true;
                 }
 
+                case JsAssignExpr { Op: "=", Left: JsMemberExpr { Computed: true, Optional: false, Object: JsIdentExpr arrId, Property: JsIdentExpr idxId } } assign
+                    when IsPureExpression(assign.Right):
+                {
+                    var arrRes = ResolveVar(scope, arrId.Name);
+                    var idxRes = ResolveVar(scope, idxId.Name);
+                    if (arrRes.Kind == ResolvedKind.Local && !arrRes.IsCaptured && arrRes.Index <= 0xFFFF &&
+                        idxRes.Kind == ResolvedKind.Local && !idxRes.IsCaptured && idxRes.Index <= 0xFFFF)
+                    {
+                        EmitExpr(assign.Right, scope);
+                        Emit(JsOpCode.SetElemLocalPop, arrRes.Index | (idxRes.Index << 16));
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                case JsAssignExpr { Op: "=", Left: JsMemberExpr { Computed: false, Optional: false, Object: JsIdentExpr objId, Property: JsLiteralExpr propLit } } assign
+                    when IsPureExpression(assign.Right):
+                {
+                    var objRes = ResolveVar(scope, objId.Name);
+                    if (objRes.Kind == ResolvedKind.Local && !objRes.IsCaptured)
+                    {
+                        EmitExpr(assign.Right, scope);
+                        Emit(JsOpCode.SetLocalPropICPop, objRes.Index, AddSetCache(propLit.Value.ToJsString()));
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                case JsAssignExpr { Op: "+=", Left: JsIdentExpr dstId, Right: JsIdentExpr srcId }:
+                {
+                    var dstRes = ResolveVar(scope, dstId.Name);
+                    var srcRes = ResolveVar(scope, srcId.Name);
+                    if (dstRes.Kind == ResolvedKind.Local && !dstRes.IsCaptured && !dstRes.IsConst &&
+                        srcRes.Kind == ResolvedKind.Local && !srcRes.IsCaptured)
+                    {
+                        Emit(JsOpCode.AddLocal, dstRes.Index, srcRes.Index);
+                        return true;
+                    }
+
+                    if (dstRes.Kind == ResolvedKind.Local && dstRes.IsConst)
+                    {
+                        EmitLoadResolved(srcRes);
+                        Emit(JsOpCode.Pop);
+                        Emit(JsOpCode.ThrowConstError);
+                        return true;
+                    }
+
+                    EmitLoadResolved(dstRes);
+                    EmitLoadResolved(srcRes);
+                    Emit(JsOpCode.Add);
+                    EmitStoreResolved(dstRes, pop: true);
+                    return true;
+                }
+
                 case JsAssignExpr { Op: not ("=" or "??=" or "||=" or "&&="), Left: JsIdentExpr id } assign:
                 {
                     var resolved = ResolveVar(scope, id.Name);
@@ -2415,6 +2490,32 @@ internal static class BytecodeCompiler
 
             if (cond is JsBinaryExpr bin)
             {
+                if (bin.Op == "<" && bin.Left is JsIdentExpr leftId)
+                {
+                    var leftRes = ResolveVar(scope, leftId.Name);
+                    if (leftRes.Kind == ResolvedKind.Local && !leftRes.IsCaptured && leftRes.Index <= 0xFFFF)
+                    {
+                        if (bin.Right is JsIdentExpr rightId)
+                        {
+                            var rightRes = ResolveVar(scope, rightId.Name);
+                            if (rightRes.Kind == ResolvedKind.Local && !rightRes.IsCaptured && rightRes.Index <= 0xFFFF)
+                            {
+                                EmitJumpB(JsOpCode.JumpIfLocalLessLocal, leftRes.Index | (rightRes.Index << 16), targetLabel);
+                                return;
+                            }
+                        }
+                        else if (TryFoldConstant(bin.Right, out var rightConst))
+                        {
+                            var constIdx = AddConstant(rightConst);
+                            if (constIdx <= 0xFFFF)
+                            {
+                                EmitJumpB(JsOpCode.JumpIfLocalLessConst, leftRes.Index | (constIdx << 16), targetLabel);
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 JsOpCode? fused = bin.Op switch
                 {
                     "<" => JsOpCode.JumpIfLess,
@@ -2475,6 +2576,10 @@ internal static class BytecodeCompiler
             {
                 case JsLiteralExpr lit:
                     EmitConstant(lit.Value);
+                    break;
+
+                case JsJsonLiteralExpr jl:
+                    Emit(JsOpCode.LoadJsonConst, AddConstant(JsValue.FromString(jl.RawJson)));
                     break;
 
                 case JsRegexExpr rx:
@@ -3191,6 +3296,16 @@ internal static class BytecodeCompiler
 
             if (!mem.Computed && mem.Property is JsLiteralExpr lit)
             {
+                if (!mem.Optional && mem.Object is JsIdentExpr objId)
+                {
+                    var objRes = ResolveVar(scope, objId.Name);
+                    if (objRes.Kind == ResolvedKind.Local && !objRes.IsCaptured)
+                    {
+                        Emit(JsOpCode.LoadLocalPropIC, objRes.Index, AddGetCache(lit.Value.ToJsString()));
+                        return;
+                    }
+                }
+
                 EmitExpr(mem.Object, scope);
                 var icIdx = AddGetCache(lit.Value.ToJsString());
                 Emit(mem.Optional ? JsOpCode.GetPropOptionalIC : JsOpCode.GetPropIC, icIdx);
@@ -3213,6 +3328,18 @@ internal static class BytecodeCompiler
             }
             else
             {
+                if (mem.Object is JsIdentExpr arrId && mem.Property is JsIdentExpr idxId)
+                {
+                    var arrRes = ResolveVar(scope, arrId.Name);
+                    var idxRes = ResolveVar(scope, idxId.Name);
+                    if (arrRes.Kind == ResolvedKind.Local && !arrRes.IsCaptured && arrRes.Index <= 0xFFFF &&
+                        idxRes.Kind == ResolvedKind.Local && !idxRes.IsCaptured && idxRes.Index <= 0xFFFF)
+                    {
+                        Emit(JsOpCode.GetElemLocal, arrRes.Index | (idxRes.Index << 16));
+                        return;
+                    }
+                }
+
                 EmitExpr(mem.Object, scope);
                 EmitExpr(mem.Property, scope);
                 Emit(JsOpCode.GetElem);
@@ -4267,6 +4394,34 @@ internal static class BytecodeCompiler
 
         private int AddConstant(JsValue val)
         {
+            if (val.Kind == JsValueKind.String)
+            {
+                var str = val.StringValue ?? string.Empty;
+                if (_stringConstMap.TryGetValue(str, out var existingStr))
+                {
+                    return existingStr;
+                }
+
+                var strIdx = _constants.Count;
+                _constants.Add(val);
+                _stringConstMap[str] = strIdx;
+                return strIdx;
+            }
+
+            if (val.Kind == JsValueKind.Number)
+            {
+                var bits = BitConverter.DoubleToInt64Bits(val.NumberValue);
+                if (_numberConstMap.TryGetValue(bits, out var existingNum))
+                {
+                    return existingNum;
+                }
+
+                var numIdx = _constants.Count;
+                _constants.Add(val);
+                _numberConstMap[bits] = numIdx;
+                return numIdx;
+            }
+
             for (var i = 0; i < _constants.Count; i++)
             {
                 if (ConstantEquals(_constants[i], val))
@@ -4349,11 +4504,170 @@ internal static class BytecodeCompiler
 
         private int CompileChildFunction(FunctionScope childFn)
         {
-            var childEmitter = new ChunkEmitter(childFn);
-            var chunk = childEmitter.EmitChunk();
+            var upvalueDescs = childFn.Upvalues.Count > 0
+                ? new JsUpvalueDesc[childFn.Upvalues.Count]
+                : [];
+            for (var i = 0; i < childFn.Upvalues.Count; i++)
+            {
+                upvalueDescs[i] = new JsUpvalueDesc(childFn.Upvalues[i].IsLocal, childFn.Upvalues[i].ParentIndex);
+            }
+
+            var declaredLength = 0;
+            foreach (var p in childFn.Parameters)
+            {
+                if (p.IsRest || p.DefaultValue is not null)
+                {
+                    break;
+                }
+
+                declaredLength++;
+            }
+
+            Func<JsBytecodeChunk> compileAction;
+            if (childFn.Upvalues.Count == 0 &&
+                childFn.SourceSlice is { } slice &&
+                childFn.InstanceFields is null &&
+                !childFn.HasSuperClass &&
+                !childFn.IsNamedFuncExpr)
+            {
+                // Zero-upvalue function: capture ONLY the 24-byte source slice so AST is GC-eligible immediately!
+                var fnName = childFn.Name;
+                var isArrow = childFn.IsArrow;
+                var isAsync = childFn.IsAsync;
+                var isGen = childFn.IsGenerator;
+                compileAction = () => CompileStandaloneFromSlice(slice, fnName, isArrow, isAsync, isGen);
+            }
+            else
+            {
+                // Closure with upvalues or class ctor: defer emission until first call (released right after compile)
+                var capturedScope = childFn;
+                compileAction = () => new ChunkEmitter(capturedScope).EmitChunk();
+            }
+
+            var chunk = JsBytecodeChunk.CreateLazy(
+                name: childFn.Name,
+                paramCount: childFn.ParamCount,
+                declaredLength: declaredLength,
+                upvalueDescs: upvalueDescs,
+                hasRestParam: childFn.HasRestParam,
+                isAsync: childFn.IsAsync,
+                isGenerator: childFn.IsGenerator,
+                isArrow: childFn.IsArrow,
+                compileAction: compileAction);
+
             var idx = _nestedChunks.Count;
             _nestedChunks.Add(chunk);
             return idx;
+        }
+
+        private static JsBytecodeChunk CompileStandaloneFromSlice(
+            JsSourceSlice slice,
+            string name,
+            bool isArrow,
+            bool isAsync,
+            bool isGenerator)
+        {
+            var (parameters, body, exprBody) = JsParser.ParseLazyFunction(slice, isArrow, isAsync, isGenerator);
+            var fn = new FunctionScope(
+                parent: null,
+                enclosingLexical: null,
+                name: name,
+                isScript: false,
+                isArrow: isArrow,
+                isAsync: isAsync,
+                parameters: parameters,
+                body: body,
+                expressionBody: exprBody,
+                instanceFields: null,
+                hasSuperClass: false,
+                isNamedFuncExpr: false,
+                isGenerator: isGenerator,
+                sourceSlice: slice);
+            var analyzer = new ScopeAnalyzer();
+            analyzer.AnalyzeStandaloneFunction(fn);
+            return new ChunkEmitter(fn).EmitChunk();
+        }
+
+        private static bool IsPureExpression(JsExpr expr) => expr switch
+        {
+            JsLiteralExpr or JsIdentExpr or JsThisExpr => true,
+            JsUnaryExpr { Op: not ("++" or "--" or "delete") } u => IsPureExpression(u.Argument),
+            JsBinaryExpr b => IsPureExpression(b.Left) && IsPureExpression(b.Right),
+            JsMemberExpr { Computed: false, Optional: false } m => IsPureExpression(m.Object),
+            JsMemberExpr { Computed: true, Optional: false } m => IsPureExpression(m.Object) && IsPureExpression(m.Property),
+            _ => false,
+        };
+
+        private static int ComputeMaxStackDepth(JsInstruction[] code)
+        {
+            var cur = 0;
+            var max = 0;
+            for (var i = 0; i < code.Length; i++)
+            {
+                var inst = code[i];
+                var delta = inst.Op switch
+                {
+                    JsOpCode.LoadConst or JsOpCode.LoadJsonConst or JsOpCode.LoadUndefined or JsOpCode.LoadNull
+                        or JsOpCode.LoadTrue or JsOpCode.LoadFalse or JsOpCode.LoadInt or JsOpCode.LoadThis
+                        or JsOpCode.LoadSuper or JsOpCode.LoadCallee or JsOpCode.NewRegex or JsOpCode.Dup
+                        or JsOpCode.LoadLocal or JsOpCode.LoadLocalCell or JsOpCode.LoadUpvalue
+                        or JsOpCode.LoadGlobalIC or JsOpCode.TypeOfGlobal or JsOpCode.CreateClosure
+                        or JsOpCode.NewObject or JsOpCode.IteratorNext or JsOpCode.IteratorRest
+                        or JsOpCode.LoadArguments or JsOpCode.LoadRestArgs or JsOpCode.ImportMeta
+                        or JsOpCode.FallbackAstExpr or JsOpCode.GetElemLocal or JsOpCode.LoadLocalPropIC => 1,
+                    JsOpCode.Dup2 => 2,
+                    JsOpCode.GetSuperProp => inst.A >= 0 ? 1 : 0,
+                    JsOpCode.CreateClass => inst.A != 0 ? 0 : 1,
+                    JsOpCode.FallbackAstStmt => inst.B != 0 ? 1 : 0,
+                    JsOpCode.NewArray => 1 - inst.A,
+                    JsOpCode.BuildTemplate => 1 - inst.A,
+                    JsOpCode.Call or JsOpCode.CallOptional or JsOpCode.Construct => -inst.A,
+                    JsOpCode.CallWithThis or JsOpCode.CallWithThisOptional => -(inst.A + 1),
+                    JsOpCode.CallMethodIC or JsOpCode.CallMethodOptionalIC => -inst.B,
+                    JsOpCode.CallSpread => -2,
+                    JsOpCode.ConstructSpread => -1,
+                    JsOpCode.ObjectRest => -inst.A,
+                    JsOpCode.DefineProp or JsOpCode.DefineGetter or JsOpCode.DefineSetter => inst.A >= 0 ? -1 : -2,
+                    JsOpCode.DefineClassMethod => inst.A >= 0 ? -1 : -2,
+                    JsOpCode.Pop or JsOpCode.StoreLocalPop or JsOpCode.InitLocal or JsOpCode.InitLocalCell
+                        or JsOpCode.StoreLocalCellPop or JsOpCode.StoreUpvaluePop or JsOpCode.StoreGlobalICPop
+                        or JsOpCode.DeclareGlobalLet or JsOpCode.JumpIfFalse or JsOpCode.JumpIfTrue
+                        or JsOpCode.JumpIfNullish or JsOpCode.JumpIfNotNullish or JsOpCode.Return
+                        or JsOpCode.Throw or JsOpCode.SetPropIC or JsOpCode.GetElem or JsOpCode.GetElemOptional
+                        or JsOpCode.DeleteElem or JsOpCode.ArrayPush or JsOpCode.ArraySpread
+                        or JsOpCode.ObjectSpread or JsOpCode.SetElemLocalPop or JsOpCode.SetLocalPropICPop
+                        or JsOpCode.Add or JsOpCode.Sub or JsOpCode.Mul or JsOpCode.Div or JsOpCode.Mod
+                        or JsOpCode.Exp or JsOpCode.BitAnd or JsOpCode.BitOr or JsOpCode.BitXor
+                        or JsOpCode.Shl or JsOpCode.Shr or JsOpCode.Ushr or JsOpCode.Lt or JsOpCode.Lte
+                        or JsOpCode.Gt or JsOpCode.Gte or JsOpCode.Eq or JsOpCode.Neq or JsOpCode.StrictEq
+                        or JsOpCode.StrictNeq or JsOpCode.In or JsOpCode.InstanceOf => -1,
+                    JsOpCode.DefineGlobalVar => inst.B == 0 ? -1 : 0,
+                    JsOpCode.JumpIfLess or JsOpCode.JumpIfLessOrEqual or JsOpCode.JumpIfGreater
+                        or JsOpCode.JumpIfGreaterOrEqual or JsOpCode.SetElem => -2,
+                    _ => 0,
+                };
+
+                cur += delta;
+                if (cur > max) max = cur;
+                if (cur < 0) cur = 0;
+            }
+
+            return Math.Max(64, max + 32);
+        }
+
+        private void EmitJumpB(JsOpCode jumpOp, int aOperand, int labelId)
+        {
+            var target = _labelTargets[labelId];
+            if (target >= 0)
+            {
+                Emit(jumpOp, aOperand, target);
+            }
+            else
+            {
+                var instrIdx = _code.Count;
+                Emit(jumpOp, aOperand, 0);
+                _jumpPatchesB.Add((instrIdx, labelId));
+            }
         }
 
         // =====================================================================

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -98,11 +99,33 @@ public sealed class BrowserNetworkClient : IDisposable
     public const string DefaultUserAgent =
         "Mozilla/5.0 (compatible; DotBrowser/1.0; +https://dotbrowser.dev)";
     public const int MaxLogEntries = 1000;
+    public const int MaxCacheEntries = 256;
+    public const long MaxCacheBytes = 64L * 1024 * 1024;
+    public const long MaxSingleCacheEntryBytes = 8L * 1024 * 1024;
 
     private readonly SocketsHttpHandler _handler;
     private readonly HttpClient _httpClient;
     private readonly Lock _lock = new();
+    private readonly Lock _cacheLock = new();
+    private readonly Dictionary<string, LinkedListNode<CachedHttpEntry>> _httpCacheMap = new(StringComparer.Ordinal);
+    private readonly LinkedList<CachedHttpEntry> _httpCacheLru = new();
+    private long _httpCacheBytes;
     private readonly Dictionary<string, string> _extraHeaders = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class CachedHttpEntry(
+        string key,
+        NetworkResponse response,
+        string? etag,
+        DateTimeOffset expiresAtUtc,
+        bool mustRevalidate)
+    {
+        public string Key { get; } = key;
+        public NetworkResponse Response { get; set; } = response;
+        public string? ETag { get; set; } = etag;
+        public DateTimeOffset ExpiresAtUtc { get; set; } = expiresAtUtc;
+        public bool MustRevalidate { get; set; } = mustRevalidate;
+        public long SizeBytes => Response.Body.Length;
+    }
     private readonly List<NetworkLogEntry> _logs = [];
     private long _logSequence;
     private readonly ConcurrentDictionary<string, TlsConnectionInfo> _tlsInfoByAuthority = new(StringComparer.OrdinalIgnoreCase);
@@ -304,8 +327,9 @@ public sealed class BrowserNetworkClient : IDisposable
             UseCookies = true,
             // Manual redirect loop enforces BlockPrivateIps, HSTS, and interceptor on every hop.
             AllowAutoRedirect = false,
+            EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            ConnectTimeout = TimeSpan.FromSeconds(15),
+            ConnectTimeout = TimeSpan.FromSeconds(5),
             SslOptions = sslOptions,
         };
 
@@ -318,6 +342,8 @@ public sealed class BrowserNetworkClient : IDisposable
         _httpClient = new HttpClient(_handler, disposeHandler: true)
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(30),
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
         };
     }
 
@@ -710,14 +736,36 @@ public sealed class BrowserNetworkClient : IDisposable
                 }
             }
 
-            using var request = new HttpRequestMessage(new HttpMethod(currentMethod), currentUri);
+            CachedHttpEntry? cachedEntry = null;
+            if (currentMethod == "GET" && interceptor is null)
+            {
+                cachedEntry = TryGetCachedEntry(currentUri.AbsoluteUri);
+                if (cachedEntry is not null &&
+                    !cachedEntry.MustRevalidate &&
+                    cachedEntry.ExpiresAtUtc > DateTimeOffset.UtcNow)
+                {
+                    sw.Stop();
+                    var cachedResp = cachedEntry.Response with { Duration = sw.Elapsed };
+                    RecordLog(currentUri.AbsoluteUri, currentMethod, cachedResp.StatusCode, cachedResp.ContentType, cachedResp.Body.Length, sw.Elapsed);
+                    return cachedResp;
+                }
+            }
+
+            using var request = new HttpRequestMessage(new HttpMethod(currentMethod), currentUri)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            };
 
             string userAgent;
-            Dictionary<string, string> extraCopy;
+            Dictionary<string, string>? extraCopy = null;
             lock (_lock)
             {
                 userAgent = _userAgent;
-                extraCopy = new Dictionary<string, string>(_extraHeaders, StringComparer.OrdinalIgnoreCase);
+                if (_extraHeaders.Count > 0)
+                {
+                    extraCopy = new Dictionary<string, string>(_extraHeaders, StringComparer.OrdinalIgnoreCase);
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(userAgent))
@@ -726,6 +774,11 @@ public sealed class BrowserNetworkClient : IDisposable
             }
 
             request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+
+            if (cachedEntry is not null && !string.IsNullOrEmpty(cachedEntry.ETag))
+            {
+                request.Headers.TryAddWithoutValidation("If-None-Match", cachedEntry.ETag);
+            }
 
             // Never leak an HTTPS Referer URL to an insecure HTTP destination.
             if (initiatorUri is not null &&
@@ -739,9 +792,12 @@ public sealed class BrowserNetworkClient : IDisposable
                 }
             }
 
-            foreach (var (key, value) in extraCopy)
+            if (extraCopy is not null)
             {
-                ApplyRequestHeader(request, key, value);
+                foreach (var (key, value) in extraCopy)
+                {
+                    ApplyRequestHeader(request, key, value);
+                }
             }
 
             if (headers is not null)
@@ -813,6 +869,15 @@ public sealed class BrowserNetworkClient : IDisposable
                     continue;
                 }
 
+                if (statusCode == 304 && cachedEntry is not null)
+                {
+                    sw.Stop();
+                    UpdateCacheFromRevalidation(cachedEntry, httpResponse);
+                    var revalidated = cachedEntry.Response with { Duration = sw.Elapsed };
+                    RecordLog(currentUri.AbsoluteUri, currentMethod, 304, revalidated.ContentType, 0, sw.Elapsed);
+                    return revalidated;
+                }
+
                 byte[] responseBytes;
                 try
                 {
@@ -873,6 +938,11 @@ public sealed class BrowserNetworkClient : IDisposable
                     sw.Elapsed,
                     tlsInfo);
 
+                if (currentMethod == "GET" && statusCode == 200 && interceptor is null)
+                {
+                    TryStoreInCache(currentUri.AbsoluteUri, networkResponse, httpResponse, resourceType);
+                }
+
                 RecordLog(finalUrl, currentMethod, statusCode, mediaType, responseBytes.Length, sw.Elapsed);
                 return networkResponse;
             }
@@ -884,34 +954,210 @@ public sealed class BrowserNetworkClient : IDisposable
         long maxBytes,
         CancellationToken cancellationToken)
     {
-        if (content.Headers.ContentLength is { } declared && declared > maxBytes)
+        var initialCapacity = 0;
+        if (content.Headers.ContentLength is { } declared)
         {
-            throw new HttpRequestException($"Response size ({declared} bytes) exceeds maximum allowed ({maxBytes} bytes).");
+            if (declared > maxBytes)
+            {
+                throw new HttpRequestException($"Response size ({declared} bytes) exceeds maximum allowed ({maxBytes} bytes).");
+            }
+            if (declared > 0 && declared <= int.MaxValue)
+            {
+                initialCapacity = (int)Math.Min(declared, 4L * 1024 * 1024);
+            }
         }
 
         await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var ms = new MemoryStream();
-        var buffer = new byte[16384];
-        long total = 0;
-
-        while (true)
+        using var ms = initialCapacity > 0 ? new MemoryStream(initialCapacity) : new MemoryStream();
+        var buffer = ArrayPool<byte>.Shared.Rent(65536);
+        try
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
-            if (read == 0)
+            long total = 0;
+            while (true)
             {
-                break;
+                var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+                if (total > maxBytes)
+                {
+                    throw new HttpRequestException($"Response exceeded maximum allowed size of {maxBytes} bytes.");
+                }
+
+                ms.Write(buffer, 0, read);
             }
 
-            total += read;
-            if (total > maxBytes)
-            {
-                throw new HttpRequestException($"Response exceeded maximum allowed size of {maxBytes} bytes.");
-            }
+            return ms.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
 
-            ms.Write(buffer, 0, read);
+    public void ClearCache()
+    {
+        lock (_cacheLock)
+        {
+            _httpCacheMap.Clear();
+            _httpCacheLru.Clear();
+            _httpCacheBytes = 0;
+        }
+    }
+
+    private CachedHttpEntry? TryGetCachedEntry(string key)
+    {
+        lock (_cacheLock)
+        {
+            if (!_httpCacheMap.TryGetValue(key, out var node))
+            {
+                return null;
+            }
+            _httpCacheLru.Remove(node);
+            _httpCacheLru.AddFirst(node);
+            return node.Value;
+        }
+    }
+
+    private void UpdateCacheFromRevalidation(CachedHttpEntry entry, HttpResponseMessage response)
+    {
+        var cc = response.Headers.CacheControl;
+        if (cc is { NoStore: true })
+        {
+            lock (_cacheLock)
+            {
+                if (_httpCacheMap.Remove(entry.Key, out var node))
+                {
+                    _httpCacheLru.Remove(node);
+                    _httpCacheBytes -= node.Value.SizeBytes;
+                }
+            }
+            return;
         }
 
-        return ms.ToArray();
+        var now = DateTimeOffset.UtcNow;
+        var etag = response.Headers.ETag?.ToString() ?? entry.ETag;
+        var maxAge = cc?.MaxAge;
+        var mustRevalidate = cc?.NoCache == true;
+        var expires = entry.ExpiresAtUtc;
+        if (maxAge.HasValue && maxAge.Value > TimeSpan.Zero)
+        {
+            var capped = maxAge.Value > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : maxAge.Value;
+            expires = now + capped;
+        }
+        else if (response.Content.Headers.Expires is { } exp && exp > now)
+        {
+            var maxAllowed = now.AddDays(1);
+            expires = exp > maxAllowed ? maxAllowed : exp;
+        }
+
+        lock (_cacheLock)
+        {
+            entry.ETag = etag;
+            entry.MustRevalidate = mustRevalidate;
+            entry.ExpiresAtUtc = expires;
+        }
+    }
+
+    private void TryStoreInCache(string key, NetworkResponse response, HttpResponseMessage httpResponse, string resourceType)
+    {
+        if (response.Body.Length > MaxSingleCacheEntryBytes)
+        {
+            return;
+        }
+
+        var cc = httpResponse.Headers.CacheControl;
+        if (cc is { NoStore: true })
+        {
+            return;
+        }
+
+        var isImmutable = false;
+        if (httpResponse.Headers.TryGetValues("Cache-Control", out var ccValues))
+        {
+            foreach (var v in ccValues)
+            {
+                if (v.Contains("immutable", StringComparison.OrdinalIgnoreCase))
+                {
+                    isImmutable = true;
+                    break;
+                }
+            }
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var etag = httpResponse.Headers.ETag?.ToString();
+        var maxAge = cc?.MaxAge;
+        var expiresHeader = httpResponse.Content.Headers.Expires;
+        var hasFutureExpires = expiresHeader.HasValue && expiresHeader.Value > now;
+        var mustRevalidate = cc?.NoCache == true;
+
+        var hasCachingHint = isImmutable ||
+                             (maxAge.HasValue && maxAge.Value > TimeSpan.Zero) ||
+                             hasFutureExpires ||
+                             !string.IsNullOrEmpty(etag);
+
+        if (!hasCachingHint)
+        {
+            return;
+        }
+
+        // Do not blindly cache HTML documents without explicit caching directives.
+        if (resourceType.Equals("document", StringComparison.OrdinalIgnoreCase) &&
+            !isImmutable &&
+            (!maxAge.HasValue || maxAge.Value <= TimeSpan.Zero) &&
+            !hasFutureExpires &&
+            string.IsNullOrEmpty(etag))
+        {
+            return;
+        }
+
+        DateTimeOffset expiresAt;
+        if (isImmutable)
+        {
+            expiresAt = now.AddHours(1);
+        }
+        else if (maxAge.HasValue && maxAge.Value > TimeSpan.Zero)
+        {
+            var capped = maxAge.Value > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : maxAge.Value;
+            expiresAt = now + capped;
+        }
+        else if (hasFutureExpires)
+        {
+            var maxAllowed = now.AddDays(1);
+            expiresAt = expiresHeader!.Value > maxAllowed ? maxAllowed : expiresHeader.Value;
+        }
+        else
+        {
+            expiresAt = DateTimeOffset.MinValue;
+            mustRevalidate = true;
+        }
+
+        var newEntry = new CachedHttpEntry(key, response, etag, expiresAt, mustRevalidate);
+        lock (_cacheLock)
+        {
+            if (_httpCacheMap.TryGetValue(key, out var existing))
+            {
+                _httpCacheLru.Remove(existing);
+                _httpCacheBytes -= existing.Value.SizeBytes;
+                _httpCacheMap.Remove(key);
+            }
+
+            while ((_httpCacheMap.Count >= MaxCacheEntries || _httpCacheBytes + newEntry.SizeBytes > MaxCacheBytes) &&
+                   _httpCacheLru.Last is { } oldest)
+            {
+                _httpCacheLru.RemoveLast();
+                _httpCacheMap.Remove(oldest.Value.Key);
+                _httpCacheBytes -= oldest.Value.SizeBytes;
+            }
+
+            var node = _httpCacheLru.AddFirst(newEntry);
+            _httpCacheMap[key] = node;
+            _httpCacheBytes += newEntry.SizeBytes;
+        }
     }
 
     private static async Task ValidatePublicHostAsync(Uri uri, CancellationToken cancellationToken)
@@ -1421,6 +1667,7 @@ public sealed class BrowserNetworkClient : IDisposable
             return;
         }
         _disposed = true;
+        ClearCache();
         _httpClient.Dispose();
     }
 }

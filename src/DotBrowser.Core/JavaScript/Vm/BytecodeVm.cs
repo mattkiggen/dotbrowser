@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace DotBrowser.Core.JavaScript.Vm;
@@ -225,6 +226,7 @@ internal sealed class BytecodeVm
 
     public JsValue ExecuteScript(JsBytecodeChunk chunk)
     {
+        if (!chunk.IsCompiled) chunk.EnsureCompiled();
         var entryFp = _fp;
         var savedSp = _sp;
         var savedTryTop = _tryTop;
@@ -254,6 +256,7 @@ internal sealed class BytecodeVm
 
     public JsValue InvokeFunction(JsFunction fn, JsBytecodeChunk chunk, JsValue thisArg, JsValue[] args, bool isConstruct = false)
     {
+        if (!chunk.IsCompiled) chunk.EnsureCompiled();
         var effectiveArgs = CombineBoundArgs(fn.BoundArgs, args);
         var effectiveThis = isConstruct
             ? thisArg
@@ -381,7 +384,7 @@ internal sealed class BytecodeVm
             {
                 state.Started = true;
                 var chunk = state.Chunk;
-                EnsureStack(chunk.LocalCount + 32);
+                EnsureStack(chunk.LocalCount + chunk.MaxStackDepth);
                 var copyCount = Math.Min(state.InitialArgs.Length, chunk.ParamCount);
                 for (var i = 0; i < copyCount; i++)
                 {
@@ -407,7 +410,7 @@ internal sealed class BytecodeVm
             else
             {
                 var saved = state.SavedStack ?? [];
-                EnsureStack(saved.Length + 32);
+                EnsureStack(Math.Max(saved.Length, state.Chunk.LocalCount) + state.Chunk.MaxStackDepth);
                 Array.Copy(saved, 0, _stack, baseSlot, saved.Length);
                 _sp = baseSlot + saved.Length;
                 _stack[_sp++] = sentValue;
@@ -579,7 +582,7 @@ internal sealed class BytecodeVm
             {
                 state.Started = true;
                 var chunk = state.Chunk;
-                EnsureStack(chunk.LocalCount + 32);
+                EnsureStack(chunk.LocalCount + chunk.MaxStackDepth);
                 var copyCount = Math.Min(state.InitialArgs.Length, chunk.ParamCount);
                 for (var i = 0; i < copyCount; i++)
                 {
@@ -605,7 +608,7 @@ internal sealed class BytecodeVm
             else
             {
                 var saved = state.SavedStack ?? [];
-                EnsureStack(saved.Length + 32);
+                EnsureStack(Math.Max(saved.Length, state.Chunk.LocalCount) + state.Chunk.MaxStackDepth);
                 Array.Copy(saved, 0, _stack, baseSlot, saved.Length);
                 _sp = baseSlot + saved.Length;
                 if (!isThrow)
@@ -682,13 +685,14 @@ internal sealed class BytecodeVm
 
     private JsValue InvokeCompiledSync(JsFunction fn, JsBytecodeChunk chunk, JsValue thisArg, JsValue[] args, bool isConstruct)
     {
+        if (!chunk.IsCompiled) chunk.EnsureCompiled();
         var entryFp = _fp;
         var savedSp = _sp;
         var savedTryTop = _tryTop;
         try
         {
             var baseSlot = _sp;
-            EnsureStack(chunk.LocalCount + 32);
+            EnsureStack(chunk.LocalCount + chunk.MaxStackDepth);
             var copyCount = Math.Min(args.Length, chunk.ParamCount);
             for (var i = 0; i < copyCount; i++)
             {
@@ -751,7 +755,7 @@ internal sealed class BytecodeVm
 
         if (!skipLocalInit)
         {
-            EnsureStack(chunk.LocalCount + 32);
+            EnsureStack(chunk.LocalCount + chunk.MaxStackDepth);
             for (var i = 0; i < chunk.LocalCount; i++)
             {
                 _stack[baseSlot + i] = JsValue.Undefined;
@@ -795,34 +799,17 @@ internal sealed class BytecodeVm
 
                 while (true)
                 {
-                    if ((uint)ip >= (uint)code.Length)
-                    {
-                        // Implicit return Undefined at end of chunk
-                        frame.Ip = ip;
-                        if (CompleteReturn(JsValue.Undefined, entryFp, out var topResult))
-                        {
-                            return topResult;
-                        }
-
-                        if (_fp <= entryFp)
-                        {
-                            return JsValue.Undefined;
-                        }
-
-                        break;
-                    }
-
-                    if (_sp + 8 > _stack.Length)
-                    {
-                        GrowStack(_sp + 64);
-                    }
-
                     var instr = code[ip++];
                     switch (instr.Op)
                     {
                         // ---------- Constants & Literals ----------
                         case JsOpCode.LoadConst:
                             _stack[_sp++] = constants[instr.A];
+                            break;
+
+                        case JsOpCode.LoadJsonConst:
+                            frame.Ip = ip;
+                            _stack[_sp++] = _runtime.ParseJson(constants[instr.A].StringValue!);
                             break;
 
                         case JsOpCode.LoadUndefined:
@@ -987,18 +974,24 @@ internal sealed class BytecodeVm
                         case JsOpCode.LoadGlobalIC:
                         {
                             ref var gc = ref globalCaches[instr.A];
-                            if (globalEnv.OwnBindingCount > 0 && globalEnv.TryGetOwnBinding(gc.Name, out var lexVal))
+                            var envVer = globalEnv.GlobalEnvVersion;
+                            if (gc.CheckedEnvVersion == envVer && gc.TryGet(globalObj, out var fastGlobal))
+                            {
+                                _stack[_sp++] = fastGlobal;
+                            }
+                            else if (globalEnv.OwnBindingCount > 0 && globalEnv.TryGetOwnBinding(gc.Name, out var lexVal))
                             {
                                 _stack[_sp++] = lexVal;
                             }
-                            else if (gc.TryGet(globalObj, out var fastGlobal))
+                            else if (gc.TryGet(globalObj, out var fastGlobal2))
                             {
-                                _stack[_sp++] = fastGlobal;
+                                gc.CheckedEnvVersion = envVer;
+                                _stack[_sp++] = fastGlobal2;
                             }
                             else
                             {
                                 frame.Ip = ip;
-                                _stack[_sp++] = LoadGlobalSlow(ref gc);
+                                _stack[_sp++] = LoadGlobalSlow(ref gc, envVer);
                             }
 
                             break;
@@ -1008,17 +1001,25 @@ internal sealed class BytecodeVm
                         {
                             ref var gc = ref globalCaches[instr.A];
                             var val = _stack[_sp - 1];
+                            var envVer = globalEnv.GlobalEnvVersion;
+                            if (gc.CheckedEnvVersion == envVer && gc.TrySet(globalObj, val))
+                            {
+                                break;
+                            }
+
                             if (globalEnv.OwnBindingCount > 0 && globalEnv.TrySetOwnBinding(gc.Name, val, _runtime))
                             {
                                 break;
                             }
 
-                            if (!gc.TrySet(globalObj, val))
+                            if (gc.TrySet(globalObj, val))
                             {
-                                frame.Ip = ip;
-                                StoreGlobalSlow(ref gc, val);
+                                gc.CheckedEnvVersion = envVer;
+                                break;
                             }
 
+                            frame.Ip = ip;
+                            StoreGlobalSlow(ref gc, val, envVer);
                             break;
                         }
 
@@ -1026,17 +1027,25 @@ internal sealed class BytecodeVm
                         {
                             ref var gc = ref globalCaches[instr.A];
                             var val = _stack[--_sp];
+                            var envVer = globalEnv.GlobalEnvVersion;
+                            if (gc.CheckedEnvVersion == envVer && gc.TrySet(globalObj, val))
+                            {
+                                break;
+                            }
+
                             if (globalEnv.OwnBindingCount > 0 && globalEnv.TrySetOwnBinding(gc.Name, val, _runtime))
                             {
                                 break;
                             }
 
-                            if (!gc.TrySet(globalObj, val))
+                            if (gc.TrySet(globalObj, val))
                             {
-                                frame.Ip = ip;
-                                StoreGlobalSlow(ref gc, val);
+                                gc.CheckedEnvVersion = envVer;
+                                break;
                             }
 
+                            frame.Ip = ip;
+                            StoreGlobalSlow(ref gc, val, envVer);
                             break;
                         }
 
@@ -1101,7 +1110,7 @@ internal sealed class BytecodeVm
                         {
                             var slot = baseSlot + instr.A;
                             var cur = _stack[slot];
-                            _stack[slot] = cur.Kind == JsValueKind.Number
+                            _stack[slot] = cur.IsNumber
                                 ? JsValue.FromNumber(cur.NumberValue + instr.B)
                                 : JsValue.FromNumber(cur.ToNumber() + instr.B);
                             break;
@@ -1116,9 +1125,186 @@ internal sealed class BytecodeVm
                                 throw _runtime.CreateJsException("TypeError", "Assignment to constant variable.");
                             }
 
-                            cell.Value = cell.Value.Kind == JsValueKind.Number
+                            cell.Value = cell.Value.IsNumber
                                 ? JsValue.FromNumber(cell.Value.NumberValue + instr.B)
                                 : JsValue.FromNumber(cell.Value.ToNumber() + instr.B);
+                            break;
+                        }
+
+                        case JsOpCode.AddLocal:
+                        {
+                            var dstSlot = baseSlot + instr.A;
+                            var l = _stack[dstSlot];
+                            var r = _stack[baseSlot + instr.B];
+                            if (l.IsNumber && r.IsNumber)
+                            {
+                                _stack[dstSlot] = JsValue.FromNumber(l.NumberValue + r.NumberValue);
+                            }
+                            else if (l.StringValue is { } ls && r.StringValue is { } rs)
+                            {
+                                _stack[dstSlot] = JsValue.FromString(ls + rs);
+                            }
+                            else
+                            {
+                                frame.Ip = ip;
+                                _stack[dstSlot] = AddSlow(l, r);
+                            }
+
+                            break;
+                        }
+
+                        case JsOpCode.JumpIfLocalLessLocal:
+                        {
+                            var l = _stack[baseSlot + (instr.A & 0xFFFF)];
+                            var r = _stack[baseSlot + (instr.A >>> 16)];
+                            var cond = (l.IsNumber && r.IsNumber)
+                                ? l.NumberValue < r.NumberValue
+                                : CompareLess(l, r);
+                            if (cond)
+                            {
+                                if (instr.B < ip) _runtime.TickStep();
+                                ip = instr.B;
+                            }
+
+                            break;
+                        }
+
+                        case JsOpCode.JumpIfLocalLessConst:
+                        {
+                            var l = _stack[baseSlot + (instr.A & 0xFFFF)];
+                            var r = constants[instr.A >>> 16];
+                            var cond = (l.IsNumber && r.IsNumber)
+                                ? l.NumberValue < r.NumberValue
+                                : CompareLess(l, r);
+                            if (cond)
+                            {
+                                if (instr.B < ip) _runtime.TickStep();
+                                ip = instr.B;
+                            }
+
+                            break;
+                        }
+
+                        case JsOpCode.GetElemLocal:
+                        {
+                            var objVal = _stack[baseSlot + (instr.A & 0xFFFF)];
+                            var keyVal = _stack[baseSlot + (instr.A >>> 16)];
+                            if (keyVal.IsNumber)
+                            {
+                                var d = keyVal.NumberValue;
+                                var idx = (int)d;
+                                if (idx >= 0 && idx == d)
+                                {
+                                    if (objVal.ArrayValue is { } arr)
+                                    {
+                                        var span = CollectionsMarshal.AsSpan(arr.Items);
+                                        _stack[_sp++] = (uint)idx < (uint)span.Length ? span[idx] : JsValue.Undefined;
+                                        break;
+                                    }
+
+                                    if (objVal.ObjectValue is JsTypedArray ta)
+                                    {
+                                        _stack[_sp++] = idx < ta.Length ? JsValue.FromNumber(ta.GetElement(idx)) : JsValue.Undefined;
+                                        break;
+                                    }
+
+                                    if (objVal.StringValue is { } s)
+                                    {
+                                        _stack[_sp++] = idx < s.Length ? JsValue.FromString(s[idx].ToString()) : JsValue.Undefined;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            frame.Ip = ip;
+                            if (objVal.IsNullOrUndefined)
+                            {
+                                throw _runtime.CreateJsException("TypeError", $"Cannot read properties of {(objVal.IsNull ? "null" : "undefined")}");
+                            }
+
+                            _stack[_sp++] = _runtime.GetMemberValue(objVal, _runtime.ToPropertyKey(keyVal));
+                            break;
+                        }
+
+                        case JsOpCode.SetElemLocalPop:
+                        {
+                            var val = _stack[--_sp];
+                            var objVal = _stack[baseSlot + (instr.A & 0xFFFF)];
+                            var keyVal = _stack[baseSlot + (instr.A >>> 16)];
+                            if (keyVal.IsNumber)
+                            {
+                                var d = keyVal.NumberValue;
+                                var idx = (int)d;
+                                if (idx >= 0 && idx == d)
+                                {
+                                    if (objVal.ArrayValue is { } arr)
+                                    {
+                                        var items = arr.Items;
+                                        var span = CollectionsMarshal.AsSpan(items);
+                                        if ((uint)idx < (uint)span.Length)
+                                        {
+                                            span[idx] = val;
+                                        }
+                                        else if (idx == items.Count)
+                                        {
+                                            items.Add(val);
+                                        }
+                                        else
+                                        {
+                                            while (items.Count < idx) items.Add(JsValue.Undefined);
+                                            items.Add(val);
+                                        }
+
+                                        break;
+                                    }
+
+                                    if (objVal.ObjectValue is JsTypedArray ta)
+                                    {
+                                        if (idx < ta.Length) ta.SetElement(idx, val.ToNumber());
+                                        break;
+                                    }
+                                }
+                            }
+
+                            frame.Ip = ip;
+                            if (objVal.AsObject is not { } targetObj)
+                            {
+                                throw _runtime.CreateJsException("TypeError", "Cannot set property of null or undefined.");
+                            }
+
+                            targetObj.SetProperty(_runtime.ToPropertyKey(keyVal), val, _runtime);
+                            break;
+                        }
+
+                        case JsOpCode.LoadLocalPropIC:
+                        {
+                            ref var cache = ref getCaches[instr.B];
+                            var target = _stack[baseSlot + instr.A];
+                            if (target.ObjectValue is { } targetObj && cache.TryGet(targetObj, out var fastVal))
+                            {
+                                _stack[_sp++] = fastVal;
+                            }
+                            else
+                            {
+                                frame.Ip = ip;
+                                _stack[_sp++] = GetPropSlow(target, ref cache);
+                            }
+
+                            break;
+                        }
+
+                        case JsOpCode.SetLocalPropICPop:
+                        {
+                            var val = _stack[--_sp];
+                            ref var cache = ref setCaches[instr.B];
+                            var target = _stack[baseSlot + instr.A];
+                            if (target.ObjectValue is { } targetObj && cache.TrySet(targetObj, val))
+                            {
+                                break;
+                            }
+
+                            frame.Ip = ip;
+                            SetPropSlow(target, val, ref cache);
                             break;
                         }
 
@@ -1126,7 +1312,7 @@ internal sealed class BytecodeVm
                         {
                             var r = _stack[--_sp];
                             var l = _stack[--_sp];
-                            var cond = (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                            var cond = (l.IsNumber && r.IsNumber)
                                 ? l.NumberValue < r.NumberValue
                                 : CompareLess(l, r);
                             if (cond)
@@ -1142,7 +1328,7 @@ internal sealed class BytecodeVm
                         {
                             var r = _stack[--_sp];
                             var l = _stack[--_sp];
-                            var cond = (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                            var cond = (l.IsNumber && r.IsNumber)
                                 ? l.NumberValue <= r.NumberValue
                                 : CompareLessOrEqual(l, r);
                             if (cond)
@@ -1158,7 +1344,7 @@ internal sealed class BytecodeVm
                         {
                             var r = _stack[--_sp];
                             var l = _stack[--_sp];
-                            var cond = (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                            var cond = (l.IsNumber && r.IsNumber)
                                 ? l.NumberValue > r.NumberValue
                                 : CompareGreater(l, r);
                             if (cond)
@@ -1174,7 +1360,7 @@ internal sealed class BytecodeVm
                         {
                             var r = _stack[--_sp];
                             var l = _stack[--_sp];
-                            var cond = (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                            var cond = (l.IsNumber && r.IsNumber)
                                 ? l.NumberValue >= r.NumberValue
                                 : CompareGreaterOrEqual(l, r);
                             if (cond)
@@ -1191,13 +1377,13 @@ internal sealed class BytecodeVm
                         {
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
-                            if (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                            if (l.IsNumber && r.IsNumber)
                             {
                                 _stack[_sp - 1] = JsValue.FromNumber(l.NumberValue + r.NumberValue);
                             }
-                            else if (l.Kind == JsValueKind.String && r.Kind == JsValueKind.String)
+                            else if (l.StringValue is { } ls && r.StringValue is { } rs)
                             {
-                                _stack[_sp - 1] = JsValue.FromString(l.StringValue + r.StringValue);
+                                _stack[_sp - 1] = JsValue.FromString(ls + rs);
                             }
                             else
                             {
@@ -1213,8 +1399,8 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromNumber(
-                                (l.Kind == JsValueKind.Number ? l.NumberValue : l.ToNumber()) -
-                                (r.Kind == JsValueKind.Number ? r.NumberValue : r.ToNumber()));
+                                (l.IsNumber ? l.NumberValue : l.ToNumber()) -
+                                (r.IsNumber ? r.NumberValue : r.ToNumber()));
                             break;
                         }
 
@@ -1223,8 +1409,8 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromNumber(
-                                (l.Kind == JsValueKind.Number ? l.NumberValue : l.ToNumber()) *
-                                (r.Kind == JsValueKind.Number ? r.NumberValue : r.ToNumber()));
+                                (l.IsNumber ? l.NumberValue : l.ToNumber()) *
+                                (r.IsNumber ? r.NumberValue : r.ToNumber()));
                             break;
                         }
 
@@ -1233,8 +1419,8 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromNumber(
-                                (l.Kind == JsValueKind.Number ? l.NumberValue : l.ToNumber()) /
-                                (r.Kind == JsValueKind.Number ? r.NumberValue : r.ToNumber()));
+                                (l.IsNumber ? l.NumberValue : l.ToNumber()) /
+                                (r.IsNumber ? r.NumberValue : r.ToNumber()));
                             break;
                         }
 
@@ -1243,8 +1429,8 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromNumber(
-                                (l.Kind == JsValueKind.Number ? l.NumberValue : l.ToNumber()) %
-                                (r.Kind == JsValueKind.Number ? r.NumberValue : r.ToNumber()));
+                                (l.IsNumber ? l.NumberValue : l.ToNumber()) %
+                                (r.IsNumber ? r.NumberValue : r.ToNumber()));
                             break;
                         }
 
@@ -1301,14 +1487,14 @@ internal sealed class BytecodeVm
                         case JsOpCode.Neg:
                         {
                             var v = _stack[_sp - 1];
-                            _stack[_sp - 1] = JsValue.FromNumber(-(v.Kind == JsValueKind.Number ? v.NumberValue : v.ToNumber()));
+                            _stack[_sp - 1] = JsValue.FromNumber(-(v.IsNumber ? v.NumberValue : v.ToNumber()));
                             break;
                         }
 
                         case JsOpCode.Pos:
                         {
                             var v = _stack[_sp - 1];
-                            _stack[_sp - 1] = JsValue.FromNumber(v.Kind == JsValueKind.Number ? v.NumberValue : v.ToNumber());
+                            _stack[_sp - 1] = JsValue.FromNumber(v.IsNumber ? v.NumberValue : v.ToNumber());
                             break;
                         }
 
@@ -1333,7 +1519,7 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromBoolean(
-                                (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                                (l.IsNumber && r.IsNumber)
                                     ? l.NumberValue < r.NumberValue
                                     : CompareLess(l, r));
                             break;
@@ -1344,7 +1530,7 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromBoolean(
-                                (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                                (l.IsNumber && r.IsNumber)
                                     ? l.NumberValue <= r.NumberValue
                                     : CompareLessOrEqual(l, r));
                             break;
@@ -1355,7 +1541,7 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromBoolean(
-                                (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                                (l.IsNumber && r.IsNumber)
                                     ? l.NumberValue > r.NumberValue
                                     : CompareGreater(l, r));
                             break;
@@ -1366,7 +1552,7 @@ internal sealed class BytecodeVm
                             var r = _stack[--_sp];
                             var l = _stack[_sp - 1];
                             _stack[_sp - 1] = JsValue.FromBoolean(
-                                (l.Kind == JsValueKind.Number && r.Kind == JsValueKind.Number)
+                                (l.IsNumber && r.IsNumber)
                                     ? l.NumberValue >= r.NumberValue
                                     : CompareGreaterOrEqual(l, r));
                             break;
@@ -1517,7 +1703,7 @@ internal sealed class BytecodeVm
                         {
                             ref var cache = ref getCaches[instr.A];
                             var target = _stack[_sp - 1];
-                            if (target.Kind == JsValueKind.Object && cache.TryGet(target.ObjectValue!, out var fastVal))
+                            if (target.ObjectValue is { } targetObj && cache.TryGet(targetObj, out var fastVal))
                             {
                                 _stack[_sp - 1] = fastVal;
                             }
@@ -1540,7 +1726,7 @@ internal sealed class BytecodeVm
                             else
                             {
                                 ref var cache = ref getCaches[instr.A];
-                                if (target.Kind == JsValueKind.Object && cache.TryGet(target.ObjectValue!, out var fastVal))
+                                if (target.ObjectValue is { } targetObj && cache.TryGet(targetObj, out var fastVal))
                                 {
                                     _stack[_sp - 1] = fastVal;
                                 }
@@ -1559,7 +1745,7 @@ internal sealed class BytecodeVm
                             var val = _stack[--_sp];
                             var target = _stack[_sp - 1];
                             ref var cache = ref setCaches[instr.A];
-                            if (target.Kind == JsValueKind.Object && cache.TrySet(target.ObjectValue!, val))
+                            if (target.ObjectValue is { } targetObj && cache.TrySet(targetObj, val))
                             {
                                 _stack[_sp - 1] = val;
                             }
@@ -1577,36 +1763,30 @@ internal sealed class BytecodeVm
                         {
                             var keyVal = _stack[--_sp];
                             var objVal = _stack[_sp - 1];
-                            if (objVal.Kind == JsValueKind.Array && keyVal.Kind == JsValueKind.Number)
+                            if (keyVal.IsNumber)
                             {
                                 var d = keyVal.NumberValue;
                                 var idx = (int)d;
                                 if (idx >= 0 && idx == d)
                                 {
-                                    var items = objVal.ArrayValue!.Items;
-                                    _stack[_sp - 1] = idx < items.Count ? items[idx] : JsValue.Undefined;
-                                    break;
-                                }
-                            }
-                            else if (objVal.ObjectValue is JsTypedArray ta && keyVal.Kind == JsValueKind.Number)
-                            {
-                                var d = keyVal.NumberValue;
-                                var idx = (int)d;
-                                if (idx >= 0 && idx == d)
-                                {
-                                    _stack[_sp - 1] = idx < ta.Length ? JsValue.FromNumber(ta.GetElement(idx)) : JsValue.Undefined;
-                                    break;
-                                }
-                            }
-                            else if (objVal.Kind == JsValueKind.String && keyVal.Kind == JsValueKind.Number)
-                            {
-                                var d = keyVal.NumberValue;
-                                var idx = (int)d;
-                                if (idx >= 0 && idx == d)
-                                {
-                                    var s = objVal.StringValue!;
-                                    _stack[_sp - 1] = idx < s.Length ? JsValue.FromString(s[idx].ToString()) : JsValue.Undefined;
-                                    break;
+                                    if (objVal.ArrayValue is { } arr)
+                                    {
+                                        var span = CollectionsMarshal.AsSpan(arr.Items);
+                                        _stack[_sp - 1] = (uint)idx < (uint)span.Length ? span[idx] : JsValue.Undefined;
+                                        break;
+                                    }
+
+                                    if (objVal.ObjectValue is JsTypedArray ta)
+                                    {
+                                        _stack[_sp - 1] = idx < ta.Length ? JsValue.FromNumber(ta.GetElement(idx)) : JsValue.Undefined;
+                                        break;
+                                    }
+
+                                    if (objVal.StringValue is { } s)
+                                    {
+                                        _stack[_sp - 1] = idx < s.Length ? JsValue.FromString(s[idx].ToString()) : JsValue.Undefined;
+                                        break;
+                                    }
                                 }
                             }
 
@@ -1628,6 +1808,20 @@ internal sealed class BytecodeVm
                             {
                                 _stack[_sp - 1] = JsValue.Undefined;
                             }
+                            else if (objVal.ArrayValue is { } arr && keyVal.IsNumber)
+                            {
+                                var d = keyVal.NumberValue;
+                                var idx = (int)d;
+                                if (idx >= 0 && idx == d)
+                                {
+                                    var span = CollectionsMarshal.AsSpan(arr.Items);
+                                    _stack[_sp - 1] = (uint)idx < (uint)span.Length ? span[idx] : JsValue.Undefined;
+                                    break;
+                                }
+
+                                frame.Ip = ip;
+                                _stack[_sp - 1] = _runtime.GetMemberValue(objVal, _runtime.ToPropertyKey(keyVal));
+                            }
                             else
                             {
                                 frame.Ip = ip;
@@ -1642,36 +1836,40 @@ internal sealed class BytecodeVm
                             var val = _stack[--_sp];
                             var keyVal = _stack[--_sp];
                             var objVal = _stack[_sp - 1];
-                            if (objVal.Kind == JsValueKind.Array && keyVal.Kind == JsValueKind.Number)
+                            if (keyVal.IsNumber)
                             {
                                 var d = keyVal.NumberValue;
                                 var idx = (int)d;
                                 if (idx >= 0 && idx == d)
                                 {
-                                    var items = objVal.ArrayValue!.Items;
-                                    if (idx < items.Count)
+                                    if (objVal.ArrayValue is { } arr)
                                     {
-                                        items[idx] = val;
-                                    }
-                                    else
-                                    {
-                                        while (items.Count < idx) items.Add(JsValue.Undefined);
-                                        items.Add(val);
+                                        var items = arr.Items;
+                                        var span = CollectionsMarshal.AsSpan(items);
+                                        if ((uint)idx < (uint)span.Length)
+                                        {
+                                            span[idx] = val;
+                                        }
+                                        else if (idx == items.Count)
+                                        {
+                                            items.Add(val);
+                                        }
+                                        else
+                                        {
+                                            while (items.Count < idx) items.Add(JsValue.Undefined);
+                                            items.Add(val);
+                                        }
+
+                                        _stack[_sp - 1] = val;
+                                        break;
                                     }
 
-                                    _stack[_sp - 1] = val;
-                                    break;
-                                }
-                            }
-                            else if (objVal.ObjectValue is JsTypedArray ta && keyVal.Kind == JsValueKind.Number)
-                            {
-                                var d = keyVal.NumberValue;
-                                var idx = (int)d;
-                                if (idx >= 0 && idx == d)
-                                {
-                                    if (idx < ta.Length) ta.SetElement(idx, val.ToNumber());
-                                    _stack[_sp - 1] = val;
-                                    break;
+                                    if (objVal.ObjectValue is JsTypedArray ta)
+                                    {
+                                        if (idx < ta.Length) ta.SetElement(idx, val.ToNumber());
+                                        _stack[_sp - 1] = val;
+                                        break;
+                                    }
                                 }
                             }
 
@@ -1824,7 +2022,7 @@ internal sealed class BytecodeVm
                             var receiver = _stack[callBase];
                             ref var cache = ref getCaches[instr.A];
                             JsValue method;
-                            if (receiver.Kind == JsValueKind.Object && cache.TryGet(receiver.ObjectValue!, out method))
+                            if (receiver.ObjectValue is { } recvObj && cache.TryGet(recvObj, out method))
                             {
                                 // Fast PIC hit
                             }
@@ -1862,7 +2060,7 @@ internal sealed class BytecodeVm
 
                             ref var cache = ref getCaches[instr.A];
                             JsValue method;
-                            if (receiver.Kind == JsValueKind.Object && cache.TryGet(receiver.ObjectValue!, out method))
+                            if (receiver.ObjectValue is { } recvObj && cache.TryGet(recvObj, out method))
                             {
                                 // Fast PIC hit
                             }
@@ -2437,15 +2635,64 @@ internal sealed class BytecodeVm
     {
         _runtime.TickStep();
 
-        if (callee.Kind == JsValueKind.Function &&
-            callee.FunctionValue is { CompiledChunk: JsBytecodeChunk calleeChunk } fn &&
+        if (callee.FunctionValue is { CompiledChunk: JsBytecodeChunk calleeChunk } fn &&
             !calleeChunk.IsAsync &&
             !calleeChunk.IsGenerator &&
             fn.BoundArgs is null)
         {
+            if (!calleeChunk.IsCompiled)
+            {
+                calleeChunk.EnsureCompiled();
+            }
+
             var effectiveThis = isConstruct
                 ? thisArg
                 : (fn.BoundThis ?? (fn.IsArrow ? thisArg : (thisArg.IsNullOrUndefined ? JsValue.FromObject(_runtime.GlobalObject) : thisArg)));
+
+            if (calleeChunk.IsFastCall)
+            {
+                var fastNeeded = callBase + calleeChunk.LocalCount + calleeChunk.MaxStackDepth;
+                if (fastNeeded > _stack.Length)
+                {
+                    GrowStack(fastNeeded);
+                }
+
+                var fastCopy = Math.Min(argc, calleeChunk.ParamCount);
+                for (var i = 0; i < fastCopy; i++)
+                {
+                    _stack[callBase + i] = _stack[argsStart + i];
+                }
+
+                for (var i = fastCopy; i < calleeChunk.LocalCount; i++)
+                {
+                    _stack[callBase + i] = JsValue.Undefined;
+                }
+
+                _sp = callBase + calleeChunk.LocalCount;
+                if (_fp >= MaxFrames)
+                {
+                    throw _runtime.CreateJsException("RangeError", "Maximum call stack size exceeded.");
+                }
+
+                if (_fp >= _frames.Length)
+                {
+                    GrowFrames();
+                }
+
+                ref var ff = ref _frames[_fp++];
+                ff.Chunk = calleeChunk;
+                ff.Callee = fn;
+                ff.ThisArg = effectiveThis;
+                ff.SuperClass = fn.SuperClass;
+                ff.Upvalues = fn.Upvalues;
+                ff.Cells = null;
+                ff.RawArgs = null;
+                ff.BaseSlot = callBase;
+                ff.Ip = 0;
+                ff.TryBase = _tryTop;
+                ff.IsConstruct = isConstruct;
+                return true;
+            }
 
             JsValue[]? rawArgs = null;
             if (calleeChunk.NeedsArguments || calleeChunk.HasRestParam)
@@ -2454,7 +2701,7 @@ internal sealed class BytecodeVm
                 for (var i = 0; i < argc; i++) rawArgs[i] = _stack[argsStart + i];
             }
 
-            var needed = calleeChunk.LocalCount + 32;
+            var needed = calleeChunk.LocalCount + calleeChunk.MaxStackDepth;
             if (callBase + needed > _stack.Length)
             {
                 GrowStack(callBase + needed);
@@ -2505,8 +2752,7 @@ internal sealed class BytecodeVm
 
     private bool DispatchConstruct(JsValue callee, int callBase, int argsStart, int argc)
     {
-        if (callee.Kind == JsValueKind.Function &&
-            callee.FunctionValue is { CompiledChunk: JsBytecodeChunk calleeChunk, IsArrow: false } fn &&
+        if (callee.FunctionValue is { CompiledChunk: JsBytecodeChunk calleeChunk, IsArrow: false } fn &&
             !calleeChunk.IsAsync &&
             !calleeChunk.IsGenerator &&
             fn.BoundArgs is null &&
@@ -2705,7 +2951,7 @@ internal sealed class BytecodeVm
     // ---------- Slow Paths ----------
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private JsValue LoadGlobalSlow(ref GlobalVarCache gc)
+    private JsValue LoadGlobalSlow(ref GlobalVarCache gc, int envVersion)
     {
         if (gc.Name == "undefined")
         {
@@ -2717,6 +2963,7 @@ internal sealed class BytecodeVm
         {
             var val = globalObj.GetProperty(gc.Name, _runtime);
             gc.Update(globalObj);
+            gc.CheckedEnvVersion = envVersion;
             return val;
         }
 
@@ -2724,11 +2971,12 @@ internal sealed class BytecodeVm
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void StoreGlobalSlow(ref GlobalVarCache gc, JsValue val)
+    private void StoreGlobalSlow(ref GlobalVarCache gc, JsValue val, int envVersion)
     {
         var globalObj = _runtime.GlobalObject;
         globalObj.SetProperty(gc.Name, val, _runtime);
         gc.Update(globalObj);
+        gc.CheckedEnvVersion = envVersion;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -2740,9 +2988,9 @@ internal sealed class BytecodeVm
         }
 
         var val = _runtime.GetMemberValue(target, cache.Key);
-        if (target.Kind == JsValueKind.Object)
+        if (target.ObjectValue is { FastShapeId: not 0 } obj)
         {
-            cache.Update(target.ObjectValue!, val);
+            cache.Update(obj, val);
         }
 
         return val;

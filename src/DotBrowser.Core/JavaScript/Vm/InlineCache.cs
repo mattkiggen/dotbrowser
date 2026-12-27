@@ -479,12 +479,14 @@ public struct GlobalVarCache
     public string Name;
     public int GlobalShapeId;
     public int SlotIndex;
+    public int CheckedEnvVersion;
 
     public GlobalVarCache(string name)
     {
         Name = name;
         GlobalShapeId = 0;
         SlotIndex = -1;
+        CheckedEnvVersion = -1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

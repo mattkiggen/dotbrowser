@@ -30,6 +30,8 @@ public sealed class BrowserPage
     private readonly Dictionary<DomElement, CssStylesheet> _linkStylesheets = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<DomElement, (string Source, CssStylesheet Sheet)> _styleSheetCache = new(ReferenceEqualityComparer.Instance);
     private bool _stylesDirty = true;
+    private bool _imagesLoaded;
+    private bool _loadExternalResourcesForCurrentDoc;
     private readonly Dictionary<DomElement, RasterImage> _images = [];
     private readonly HashSet<DomElement> _executedScripts = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<DomElement> _loadedLinks = new(ReferenceEqualityComparer.Instance);
@@ -479,6 +481,7 @@ public sealed class BrowserPage
 
     public byte[] ScreenshotPng(bool fullPage = false, LayoutRect? clip = null)
     {
+        EnsureImagesLoaded();
         var layout = RenderLayout();
         var image = SoftwareRasterizer.Render(layout, ViewportWidth, ViewportHeight, fullPage, clip, _images);
         return PngEncoder.Encode(image.RgbaPixels, image.Width, image.Height);
@@ -486,8 +489,20 @@ public sealed class BrowserPage
 
     public byte[] PrintPdf()
     {
+        EnsureImagesLoaded();
         var layout = RenderLayout();
         return PdfWriter.RenderPdf(layout, ViewportWidth, ViewportHeight, _images);
+    }
+
+    private void EnsureImagesLoaded()
+    {
+        if (_imagesLoaded)
+        {
+            return;
+        }
+        LoadImagesAsync(_loadExternalResourcesForCurrentDoc, CancellationToken.None)
+            .GetAwaiter()
+            .GetResult();
     }
 
     public string ToMarkdown(bool mainContentOnly = false) => MarkdownConverter.Convert(Document, Url, mainContentOnly);
@@ -616,6 +631,7 @@ public sealed class BrowserPage
         CancellationToken cancellationToken)
     {
         ReleaseCurrentPageState();
+        _loadExternalResourcesForCurrentDoc = loadExternalResources;
         Document = HtmlParser.Parse(html, baseUrl, Context.Options.MaxDomNodes);
         _executedScripts.Clear();
         _loadedLinks.Clear();
@@ -641,11 +657,11 @@ public sealed class BrowserPage
             {
                 RunInitScripts();
                 await ExecuteScriptsAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
-                DrainJsAndInvalidate();
+                await DrainJsAndInvalidateAsync(cancellationToken).ConfigureAwait(false);
 
                 DispatchEventIfEnabled(Document, "DOMContentLoaded", bubbles: true, cancelable: false);
                 DispatchEventIfEnabled(Document, "load", bubbles: false, cancelable: false);
-                DrainJsAndInvalidate();
+                await DrainJsAndInvalidateAsync(cancellationToken).ConfigureAwait(false);
 
                 await ProcessPendingDynamicResourcesAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
             }
@@ -658,7 +674,10 @@ public sealed class BrowserPage
             _jsCallbacks = null;
         }
 
-        await LoadImagesAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
+        if (Context.Options.AutoLoadImages)
+        {
+            await LoadImagesAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task LoadStylesheetsAsync(bool loadExternalResources, CancellationToken cancellationToken)
@@ -666,6 +685,7 @@ public sealed class BrowserPage
         if (loadExternalResources && !Context.Network.IsResourceTypeBlocked("stylesheet"))
         {
             var linkEls = CssSelector.QuerySelectorAll(Document, "link[rel][href]");
+            var pending = new List<(DomElement Element, string Url)>();
             foreach (var linkEl in linkEls)
             {
                 var rel = linkEl.GetAttribute("rel") ?? string.Empty;
@@ -681,23 +701,35 @@ public sealed class BrowserPage
                     continue;
                 }
 
-                var resolved = BrowserNetworkClient.ResolveUrl(Url, href);
-                try
+                pending.Add((linkEl, BrowserNetworkClient.ResolveUrl(Url, href)));
+            }
+
+            if (pending.Count > 0)
+            {
+                using var gate = new SemaphoreSlim(8, 8);
+                var tasks = new Task<DynamicFetchResult>[pending.Count];
+                for (var i = 0; i < pending.Count; i++)
                 {
-                    var cssResp = await FetchTrackedAsync(resolved, "GET", resourceType: "stylesheet", cancellationToken: cancellationToken)
-                        .ConfigureAwait(false);
-                    if (cssResp.IsSuccessStatusCode)
+                    tasks[i] = FetchDynamicResourceAsync(pending[i].Element, pending[i].Url, "stylesheet", gate, cancellationToken);
+                }
+
+                var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+                for (var i = 0; i < results.Length; i++)
+                {
+                    var res = results[i];
+                    results[i] = null!;
+                    if (res.Response is { IsSuccessStatusCode: true } resp)
                     {
-                        var cssText = cssResp.GetBodyAsString();
+                        var cssText = resp.GetBodyAsString();
                         if (!string.IsNullOrWhiteSpace(cssText))
                         {
-                            _linkStylesheets[linkEl] = CssParser.ParseStylesheet(cssText);
+                            _linkStylesheets[res.Element] = CssParser.ParseStylesheet(cssText);
                         }
                     }
-                }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
-                {
-                    AddConsoleLog("warn", $"Failed to load stylesheet {resolved}: {ex.Message}");
+                    else if (res.Error is not null)
+                    {
+                        AddConsoleLog("warn", $"Failed to load stylesheet {res.ResolvedUrl}: {res.Error}");
+                    }
                 }
             }
         }
@@ -708,12 +740,14 @@ public sealed class BrowserPage
 
     private async Task LoadImagesAsync(bool loadExternalResources, CancellationToken cancellationToken)
     {
+        _imagesLoaded = true;
         if (Context.Network.IsResourceTypeBlocked("image"))
         {
             return;
         }
 
         var imgEls = CssSelector.QuerySelectorAll(Document, "img[src]");
+        var pending = new List<(DomElement Element, string Url)>();
         foreach (var imgEl in imgEls)
         {
             var src = imgEl.GetAttribute("src");
@@ -727,23 +761,37 @@ public sealed class BrowserPage
                 continue;
             }
 
-            var resolved = BrowserNetworkClient.ResolveUrl(Url, src);
-            try
+            pending.Add((imgEl, BrowserNetworkClient.ResolveUrl(Url, src)));
+        }
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        using var gate = new SemaphoreSlim(8, 8);
+        var tasks = new Task<DynamicFetchResult>[pending.Count];
+        for (var i = 0; i < pending.Count; i++)
+        {
+            tasks[i] = FetchDynamicResourceAsync(pending[i].Element, pending[i].Url, "image", gate, cancellationToken);
+        }
+
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        for (var i = 0; i < results.Length; i++)
+        {
+            var res = results[i];
+            results[i] = null!;
+            if (res.Response is { IsSuccessStatusCode: true, Body.Length: > 0 } resp)
             {
-                var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "image", cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode && resp.Body.Length > 0)
+                var decoded = ImageDecoder.Decode(resp.Body, resp.ContentType);
+                if (decoded is not null)
                 {
-                    var decoded = ImageDecoder.Decode(resp.Body, resp.ContentType);
-                    if (decoded is not null)
-                    {
-                        _images[imgEl] = decoded;
-                    }
+                    _images[res.Element] = decoded;
                 }
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
+            else if (res.Error is not null)
             {
-                AddConsoleLog("warn", $"Failed to load image {resolved}: {ex.Message}");
+                AddConsoleLog("warn", $"Failed to load image {res.ResolvedUrl}: {res.Error}");
             }
         }
     }
@@ -761,15 +809,23 @@ public sealed class BrowserPage
         }
 
         var iframes = CssSelector.QuerySelectorAll(ownerDoc, "iframe");
+        var pending = new List<(DomElement Element, string Url)>();
+        var srcdocDocs = new List<(DomDocument Doc, string BaseUrl)>();
+
         foreach (var iframe in iframes)
         {
+            // Per HTML5, <noscript> contents are inert when scripting is enabled.
+            if (JavaScriptEnabled && FindEnclosingTag(iframe, "noscript") is not null)
+            {
+                continue;
+            }
+
             var srcdoc = iframe.GetAttribute("srcdoc");
             if (srcdoc is not null)
             {
                 var childDoc = HtmlParser.Parse(srcdoc, baseUrl, Context.Options.MaxDomNodes);
                 iframe.ContentDocument = childDoc;
-                await LoadIframesAsync(childDoc, baseUrl, depth + 1, loadExternalResources, cancellationToken)
-                    .ConfigureAwait(false);
+                srcdocDocs.Add((childDoc, baseUrl));
                 continue;
             }
 
@@ -785,32 +841,52 @@ public sealed class BrowserPage
                 continue;
             }
 
-            var resolved = BrowserNetworkClient.ResolveUrl(baseUrl, src);
-            try
+            pending.Add((iframe, BrowserNetworkClient.ResolveUrl(baseUrl, src)));
+        }
+
+        foreach (var (childDoc, childBase) in srcdocDocs)
+        {
+            await LoadIframesAsync(childDoc, childBase, depth + 1, loadExternalResources, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        using var gate = new SemaphoreSlim(4, 4);
+        var tasks = new Task<DynamicFetchResult>[pending.Count];
+        for (var i = 0; i < pending.Count; i++)
+        {
+            tasks[i] = FetchDynamicResourceAsync(pending[i].Element, pending[i].Url, "iframe", gate, cancellationToken);
+        }
+
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        for (var i = 0; i < results.Length; i++)
+        {
+            var res = results[i];
+            results[i] = null!;
+            if (res.Response is { IsSuccessStatusCode: true } resp)
             {
-                var resp = await FetchTrackedAsync(resolved, "GET", resourceType: "iframe", cancellationToken: cancellationToken)
+                var childHtml = (resp.IsPlainText || resp.IsJson)
+                    ? $"<!DOCTYPE html><html><body><pre>{WebUtility.HtmlEncode(resp.GetBodyAsString())}</pre></body></html>"
+                    : resp.GetBodyAsString();
+                var childDoc = HtmlParser.Parse(childHtml, resp.Url, Context.Options.MaxDomNodes);
+                res.Element.ContentDocument = childDoc;
+                await LoadIframesAsync(childDoc, resp.Url, depth + 1, loadExternalResources: true, cancellationToken)
                     .ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var childHtml = (resp.IsPlainText || resp.IsJson)
-                        ? $"<!DOCTYPE html><html><body><pre>{WebUtility.HtmlEncode(resp.GetBodyAsString())}</pre></body></html>"
-                        : resp.GetBodyAsString();
-                    var childDoc = HtmlParser.Parse(childHtml, resp.Url, Context.Options.MaxDomNodes);
-                    iframe.ContentDocument = childDoc;
-                    await LoadIframesAsync(childDoc, resp.Url, depth + 1, loadExternalResources: true, cancellationToken)
-                        .ConfigureAwait(false);
-                }
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
+            else if (res.Error is not null)
             {
-                AddConsoleLog("warn", $"Failed to load iframe {resolved}: {ex.Message}");
+                AddConsoleLog("warn", $"Failed to load iframe {res.ResolvedUrl}: {res.Error}");
             }
         }
     }
 
     private void InitializeJsRuntime()
     {
-        _jsRuntime = new JsRuntime(maxSteps: 5_000_000);
+        _jsRuntime = new JsRuntime(host: null, maxSteps: 5_000_000, sharedScriptCache: Context.ScriptCache);
         _jsCallbacks = new JsHostCallbacks
         {
             OnConsole = entry =>
@@ -828,18 +904,7 @@ public sealed class BrowserPage
             {
                 var resolved = BrowserNetworkClient.ResolveUrl(Url, fetchUrl);
                 var bodyBytes = body is not null ? Encoding.UTF8.GetBytes(body) : null;
-                string? contentType = null;
-                if (headers is not null)
-                {
-                    foreach (var (k, v) in headers)
-                    {
-                        if (k.Equals("content-type", StringComparison.OrdinalIgnoreCase))
-                        {
-                            contentType = v;
-                            break;
-                        }
-                    }
-                }
+                var contentType = FindContentTypeHeader(headers);
 
                 var beforeSeq = Context.Network.LogSequence;
                 Interlocked.Increment(ref _inFlightRequests);
@@ -864,11 +929,30 @@ public sealed class BrowserPage
                     CaptureNewNetworkLogs(beforeSeq);
                 }
 
-                var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var (k, v) in resp.Headers)
-                {
-                    respHeaders[k] = v;
-                }
+                var respHeaders = resp.Headers is Dictionary<string, string> d
+                    ? d
+                    : new Dictionary<string, string>(resp.Headers, StringComparer.OrdinalIgnoreCase);
+
+                return new JsFetchResponse(resp.StatusCode, resp.StatusText, resp.GetBodyAsString(), respHeaders, resp.Url);
+            },
+            FetchAsync = async (fetchUrl, method, headers, body) =>
+            {
+                var resolved = BrowserNetworkClient.ResolveUrl(Url, fetchUrl);
+                var bodyBytes = body is not null ? Encoding.UTF8.GetBytes(body) : null;
+                var contentType = FindContentTypeHeader(headers);
+
+                var resp = await FetchTrackedAsync(
+                        resolved,
+                        method,
+                        headers,
+                        bodyBytes,
+                        contentType,
+                        resourceType: "fetch")
+                    .ConfigureAwait(false);
+
+                var respHeaders = resp.Headers is Dictionary<string, string> d
+                    ? d
+                    : new Dictionary<string, string>(resp.Headers, StringComparer.OrdinalIgnoreCase);
 
                 return new JsFetchResponse(resp.StatusCode, resp.StatusText, resp.GetBodyAsString(), respHeaders, resp.Url);
             },
@@ -966,10 +1050,92 @@ public sealed class BrowserPage
         }
 
         var scripts = CssSelector.QuerySelectorAll(Document, "script");
+        var externalToPrefetch = new List<(DomElement Element, string Url)>();
+        if (loadExternalResources && !Context.Network.IsResourceTypeBlocked("script"))
+        {
+            foreach (var scriptEl in scripts)
+            {
+                if (scriptEl.HasAttribute("nomodule") || !IsExecutableScriptType(scriptEl.GetAttribute("type")))
+                {
+                    continue;
+                }
+                var src = scriptEl.GetAttribute("src");
+                if (!string.IsNullOrWhiteSpace(src))
+                {
+                    externalToPrefetch.Add((scriptEl, BrowserNetworkClient.ResolveUrl(Url, src)));
+                }
+            }
+        }
+
+        Dictionary<DomElement, DynamicFetchResult>? prefetched = null;
+        if (externalToPrefetch.Count > 1)
+        {
+            using var gate = new SemaphoreSlim(8, 8);
+            var tasks = new Task<DynamicFetchResult>[externalToPrefetch.Count];
+            for (var i = 0; i < externalToPrefetch.Count; i++)
+            {
+                tasks[i] = FetchDynamicResourceAsync(externalToPrefetch[i].Element, externalToPrefetch[i].Url, "script", gate, cancellationToken);
+            }
+
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            prefetched = new Dictionary<DomElement, DynamicFetchResult>(results.Length, ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < results.Length; i++)
+            {
+                prefetched[results[i].Element] = results[i];
+                results[i] = null!;
+            }
+        }
+
         foreach (var scriptEl in scripts)
         {
-            await ExecuteScriptElementAsync(scriptEl, loadExternalResources, cancellationToken).ConfigureAwait(false);
+            if (prefetched is not null && prefetched.Remove(scriptEl, out var res))
+            {
+                if (!_executedScripts.Add(scriptEl)) continue;
+                var prevScript = _currentScript;
+                _currentScript = scriptEl;
+                try
+                {
+                    if (res.Response is { IsSuccessStatusCode: true } resp)
+                    {
+                        var source = resp.GetBodyAsString();
+                        var resUrl = res.ResolvedUrl;
+                        res = null!;
+                        ExecuteScriptSafely(source, resUrl);
+                        DispatchEventIfEnabled(scriptEl, "load", bubbles: false, cancelable: false);
+                    }
+                    else
+                    {
+                        var detail = res.Error ?? (res.Response is not null ? $"HTTP {res.Response.StatusCode}" : "unknown error");
+                        AddConsoleLog("warn", $"Failed to load script {res.ResolvedUrl}: {detail}");
+                        DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
+                    }
+                }
+                finally
+                {
+                    _currentScript = prevScript;
+                }
+            }
+            else
+            {
+                await ExecuteScriptElementAsync(scriptEl, loadExternalResources, cancellationToken).ConfigureAwait(false);
+            }
         }
+    }
+
+    private static string? FindContentTypeHeader(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null)
+        {
+            return null;
+        }
+        foreach (var (k, v) in headers)
+        {
+            if (k.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+            {
+                return v;
+            }
+        }
+        return null;
     }
 
     private async Task ExecuteScriptElementAsync(DomElement scriptEl, bool loadExternalResources, CancellationToken cancellationToken)
@@ -1129,9 +1295,9 @@ public sealed class BrowserPage
 
             if (linksBatch.Count == 0 && scriptItems.Count == 0)
             {
-                if (_jsRuntime.HasPendingDueTasks(JsRuntime.DefaultMaxTimerAdvanceMs))
+                if (_jsRuntime.HasPendingDueTasks(JsRuntime.DefaultMaxTimerAdvanceMs) || _jsRuntime.HasPendingAsyncFetches)
                 {
-                    DrainJsAndInvalidate();
+                    await DrainJsAndInvalidateAsync(cancellationToken).ConfigureAwait(false);
                     if (_pendingLinks.Count > 0 || _pendingScripts.Count > 0)
                     {
                         continue;
@@ -1241,7 +1407,7 @@ public sealed class BrowserPage
             scriptResults = [];
             scriptResultMap.Clear();
 
-            DrainJsAndInvalidate();
+            await DrainJsAndInvalidateAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1598,6 +1764,58 @@ public sealed class BrowserPage
         }
     }
 
+    private async Task DrainJsAndInvalidateAsync(CancellationToken cancellationToken)
+    {
+        if (_jsRuntime is null)
+        {
+            _stylesDirty = true;
+            InvalidateLayout();
+            return;
+        }
+
+        var budget = Stopwatch.StartNew();
+        const int maxAsyncWaitMs = 8_000;
+        const int maxDrainRounds = 64;
+
+        for (var round = 0; round < maxDrainRounds; round++)
+        {
+            DrainJsAndInvalidate();
+
+            if (!_jsRuntime.HasPendingAsyncFetches)
+            {
+                break;
+            }
+
+            var remainingMs = maxAsyncWaitMs - (int)budget.ElapsedMilliseconds;
+            if (remainingMs <= 0)
+            {
+                break;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(remainingMs);
+            try
+            {
+                await _jsRuntime.WaitForAnyPendingAsyncFetchAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            try
+            {
+                _jsRuntime.DrainCompletedAsyncFetches();
+            }
+            catch (Exception ex)
+            {
+                AddConsoleLog("error", $"Async fetch error: {ex.Message}");
+            }
+        }
+
+        DrainJsAndInvalidate();
+    }
+
     private void DrainJsAndInvalidate()
     {
         if (_jsRuntime is not null)
@@ -1727,6 +1945,8 @@ public sealed class BrowserPage
         _pendingLinks.Clear();
         _consoleLogs.Clear();
         _stylesDirty = true;
+        _imagesLoaded = false;
+        _loadExternalResourcesForCurrentDoc = false;
         ScrollX = 0;
         ScrollY = 0;
         Document = new DomDocument(Url);

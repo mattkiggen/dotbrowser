@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -27,11 +28,14 @@ internal sealed class JsBinding
 public sealed class JsEnvironment
 {
     private readonly Dictionary<string, JsBinding> _bindings = new(StringComparer.Ordinal);
+    private int _globalEnvVersion;
     public JsEnvironment? Parent { get; }
     public bool IsFunctionScope { get; }
     public JsObject? GlobalObject { get; }
     public JsValue? ThisBinding { get; set; }
     public JsValue? SuperClass { get; set; }
+
+    internal int GlobalEnvVersion => _globalEnvVersion;
 
     public JsEnvironment(JsEnvironment? parent = null, bool isFunctionScope = false, JsObject? globalObject = null)
     {
@@ -83,12 +87,22 @@ public sealed class JsEnvironment
         else
         {
             target._bindings[name] = new JsBinding(value, isConst: false);
+            target._globalEnvVersion++;
         }
     }
 
     public void DefineLet(string name, JsValue value, bool isConst = false)
     {
-        _bindings[name] = new JsBinding(value, isConst);
+        if (!_bindings.TryGetValue(name, out var existing))
+        {
+            _bindings[name] = new JsBinding(value, isConst);
+            _globalEnvVersion++;
+        }
+        else
+        {
+            existing.Value = value;
+            existing.IsConst = isConst;
+        }
     }
 
     internal int OwnBindingCount => _bindings.Count;
@@ -298,44 +312,338 @@ internal sealed class JsXhrState
     public Dictionary<string, List<JsValue>> Listeners { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
+internal sealed class JsSameValueZeroComparer : IEqualityComparer<JsValue>
+{
+    public static readonly JsSameValueZeroComparer Instance = new();
+    public bool Equals(JsValue x, JsValue y) => JsValue.SameValueZero(x, y);
+    public int GetHashCode(JsValue obj) => obj.GetHashCode();
+}
+
 internal sealed class JsMapStorage
 {
-    public List<(JsValue Key, JsValue Value)> Entries { get; } = [];
+    private readonly Dictionary<JsValue, int> _index = new(JsSameValueZeroComparer.Instance);
+    private readonly List<(JsValue Key, JsValue Value, bool Alive)> _slots = [];
 
-    public int FindIndex(JsValue key)
+    public int Count => _index.Count;
+
+    public bool Has(JsValue key) => _index.ContainsKey(key);
+
+    public bool TryGet(JsValue key, out JsValue value)
     {
-        for (var i = 0; i < Entries.Count; i++)
+        if (_index.TryGetValue(key, out var idx))
         {
-            if (JsValue.SameValueZero(Entries[i].Key, key))
+            value = _slots[idx].Value;
+            return true;
+        }
+
+        value = JsValue.Undefined;
+        return false;
+    }
+
+    public void Set(JsValue key, JsValue value)
+    {
+        if (_index.TryGetValue(key, out var idx))
+        {
+            _slots[idx] = (_slots[idx].Key, value, true);
+            return;
+        }
+
+        _index[key] = _slots.Count;
+        _slots.Add((key, value, true));
+    }
+
+    public bool Delete(JsValue key)
+    {
+        if (!_index.Remove(key, out var idx))
+        {
+            return false;
+        }
+
+        _slots[idx] = (JsValue.Undefined, JsValue.Undefined, false);
+        if (_slots.Count > 64 && _slots.Count > _index.Count * 2)
+        {
+            Compact();
+        }
+
+        return true;
+    }
+
+    public void Clear()
+    {
+        _index.Clear();
+        _slots.Clear();
+    }
+
+    public List<(JsValue Key, JsValue Value)> SnapshotEntries()
+    {
+        var result = new List<(JsValue Key, JsValue Value)>(_index.Count);
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
             {
-                return i;
+                result.Add((slot.Key, slot.Value));
             }
         }
 
-        return -1;
+        return result;
+    }
+
+    public void CopyKeysTo(List<JsValue> dest)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
+            {
+                dest.Add(slot.Key);
+            }
+        }
+    }
+
+    public void CopyValuesTo(List<JsValue> dest)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
+            {
+                dest.Add(slot.Value);
+            }
+        }
+    }
+
+    public void CopyEntryArraysTo(List<JsValue> dest, JsObject arrayPrototype)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
+            {
+                dest.Add(JsValue.FromArray(new JsArray([slot.Key, slot.Value], arrayPrototype)));
+            }
+        }
+    }
+
+    private void Compact()
+    {
+        var write = 0;
+        for (var read = 0; read < _slots.Count; read++)
+        {
+            var slot = _slots[read];
+            if (slot.Alive)
+            {
+                if (write != read)
+                {
+                    _slots[write] = slot;
+                    _index[slot.Key] = write;
+                }
+
+                write++;
+            }
+        }
+
+        if (write < _slots.Count)
+        {
+            _slots.RemoveRange(write, _slots.Count - write);
+        }
     }
 }
 
 internal sealed class JsSetStorage
 {
-    public List<JsValue> Items { get; } = [];
+    private readonly Dictionary<JsValue, int> _index = new(JsSameValueZeroComparer.Instance);
+    private readonly List<(JsValue Item, bool Alive)> _slots = [];
 
-    public int FindIndex(JsValue item)
+    public int Count => _index.Count;
+
+    public bool Has(JsValue item) => _index.ContainsKey(item);
+
+    public void Add(JsValue item)
     {
-        for (var i = 0; i < Items.Count; i++)
+        if (_index.ContainsKey(item))
         {
-            if (JsValue.SameValueZero(Items[i], item))
+            return;
+        }
+
+        _index[item] = _slots.Count;
+        _slots.Add((item, true));
+    }
+
+    public bool Delete(JsValue item)
+    {
+        if (!_index.Remove(item, out var idx))
+        {
+            return false;
+        }
+
+        _slots[idx] = (JsValue.Undefined, false);
+        if (_slots.Count > 64 && _slots.Count > _index.Count * 2)
+        {
+            Compact();
+        }
+
+        return true;
+    }
+
+    public void Clear()
+    {
+        _index.Clear();
+        _slots.Clear();
+    }
+
+    public List<JsValue> SnapshotItems()
+    {
+        var result = new List<JsValue>(_index.Count);
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
             {
-                return i;
+                result.Add(slot.Item);
             }
         }
 
-        return -1;
+        return result;
+    }
+
+    public void CopyItemsTo(List<JsValue> dest)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
+            {
+                dest.Add(slot.Item);
+            }
+        }
+    }
+
+    public void CopyEntryArraysTo(List<JsValue> dest, JsObject arrayPrototype)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (slot.Alive)
+            {
+                dest.Add(JsValue.FromArray(new JsArray([slot.Item, slot.Item], arrayPrototype)));
+            }
+        }
+    }
+
+    private void Compact()
+    {
+        var write = 0;
+        for (var read = 0; read < _slots.Count; read++)
+        {
+            var slot = _slots[read];
+            if (slot.Alive)
+            {
+                if (write != read)
+                {
+                    _slots[write] = slot;
+                    _index[slot.Item] = write;
+                }
+
+                write++;
+            }
+        }
+
+        if (write < _slots.Count)
+        {
+            _slots.RemoveRange(write, _slots.Count - write);
+        }
+    }
+}
+
+public sealed class JsCompiledScriptCache
+{
+    public const int DefaultMaxEntries = 128;
+
+    private readonly int _maxEntries;
+    private readonly Lock _lock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, JsBytecodeChunk Chunk)>> _entries = new(StringComparer.Ordinal);
+    private readonly LinkedList<(string Key, JsBytecodeChunk Chunk)> _lru = new();
+
+    public JsCompiledScriptCache(int maxEntries = DefaultMaxEntries)
+    {
+        _maxEntries = Math.Max(1, maxEntries);
+    }
+
+    public int Count
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _entries.Count;
+            }
+        }
+    }
+
+    public void Clear()
+    {
+        lock (_lock)
+        {
+            _entries.Clear();
+            _lru.Clear();
+        }
+    }
+
+    internal bool TryGet(string code, out JsBytecodeChunk chunk)
+    {
+        lock (_lock)
+        {
+            if (_entries.TryGetValue(code, out var node))
+            {
+                if (!ReferenceEquals(_lru.First, node))
+                {
+                    _lru.Remove(node);
+                    _lru.AddFirst(node);
+                }
+
+                chunk = node.Value.Chunk.CloneForRuntime();
+                return true;
+            }
+        }
+
+        chunk = null!;
+        return false;
+    }
+
+    internal void Set(string code, JsBytecodeChunk chunk)
+    {
+        var stored = chunk.CloneForRuntime();
+        lock (_lock)
+        {
+            if (_entries.TryGetValue(code, out var existing))
+            {
+                _lru.Remove(existing);
+                existing.Value = (code, stored);
+                _lru.AddFirst(existing);
+                return;
+            }
+
+            if (_entries.Count >= _maxEntries && _lru.Last is { } oldest)
+            {
+                _entries.Remove(oldest.Value.Key);
+                _lru.RemoveLast();
+            }
+
+            var node = _lru.AddFirst((code, stored));
+            _entries[code] = node;
+        }
     }
 }
 
 internal sealed class JsRegExpHost
 {
+    private const int MaxRegexCacheEntries = 512;
+    private static readonly ConcurrentDictionary<(string Pattern, RegexOptions Options), Regex> RegexCache = new();
+    private static string? _lastPattern;
+    private static RegexOptions _lastOptions;
+    private static Regex? _lastRegex;
+
     public string Pattern { get; }
     public string Flags { get; }
     public Regex Regex { get; }
@@ -350,30 +658,55 @@ internal sealed class JsRegExpHost
     {
         Pattern = pattern;
         Flags = flags;
-        Global = flags.Contains('g');
-        IgnoreCase = flags.Contains('i');
-        Multiline = flags.Contains('m');
-        DotAll = flags.Contains('s');
-        Sticky = flags.Contains('y');
 
         var options = RegexOptions.ECMAScript;
-        if (IgnoreCase)
+        if (flags.Length > 0)
         {
-            options |= RegexOptions.IgnoreCase;
+            Global = flags.Contains('g');
+            IgnoreCase = flags.Contains('i');
+            Multiline = flags.Contains('m');
+            DotAll = flags.Contains('s');
+            Sticky = flags.Contains('y');
+
+            if (IgnoreCase)
+            {
+                options |= RegexOptions.IgnoreCase;
+            }
+
+            if (Multiline)
+            {
+                options |= RegexOptions.Multiline;
+            }
+
+            if (DotAll)
+            {
+                // ECMAScript + Singleline can conflict in .NET RegexOptions; clear ECMAScript when Singleline is used
+                options = (options & ~RegexOptions.ECMAScript) | RegexOptions.Singleline;
+            }
         }
 
-        if (Multiline)
+        if (ReferenceEquals(pattern, Volatile.Read(ref _lastPattern)) && options == _lastOptions && Volatile.Read(ref _lastRegex) is { } fastRegex)
         {
-            options |= RegexOptions.Multiline;
+            Regex = fastRegex;
+            return;
         }
 
-        if (DotAll)
+        var key = (pattern, options);
+        if (!RegexCache.TryGetValue(key, out var cached))
         {
-            // ECMAScript + Singleline can conflict in .NET RegexOptions; clear ECMAScript when Singleline is used
-            options = (options & ~RegexOptions.ECMAScript) | RegexOptions.Singleline;
+            cached = new Regex(pattern, options, TimeSpan.FromMilliseconds(250));
+            if (RegexCache.Count >= MaxRegexCacheEntries)
+            {
+                RegexCache.Clear();
+            }
+
+            RegexCache[key] = cached;
         }
 
-        Regex = new Regex(pattern, options, TimeSpan.FromMilliseconds(250));
+        Volatile.Write(ref _lastRegex, cached);
+        _lastOptions = options;
+        Volatile.Write(ref _lastPattern, pattern);
+        Regex = cached;
     }
 }
 
@@ -435,12 +768,23 @@ public sealed class JsRuntime
     private readonly Dictionary<string, JsSymbol> _symbolsByPropKey = new(StringComparer.Ordinal);
     private readonly Dictionary<string, JsObject> _errorPrototypes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, JsBytecodeChunk> _scriptCache = new(StringComparer.Ordinal);
+    private readonly JsCompiledScriptCache? _sharedScriptCache;
+    private readonly List<PendingAsyncFetch> _pendingAsyncFetches = [];
     private readonly BytecodeVm _vm;
 
-    public JsRuntime(JsHostCallbacks? host = null, int maxSteps = 500_000)
+    private sealed record PendingAsyncFetch(
+        Task<JsFetchResponse> Task,
+        Action<JsFetchResponse> OnSuccess,
+        Action<Exception> OnError);
+
+    public JsRuntime(
+        JsHostCallbacks? host = null,
+        int maxSteps = 500_000,
+        JsCompiledScriptCache? sharedScriptCache = null)
     {
         Host = host ?? new JsHostCallbacks();
         MaxSteps = maxSteps;
+        _sharedScriptCache = sharedScriptCache;
 
         ObjectPrototype = new JsObject(null) { ClassName = "Object", IsPrototypeObject = true };
         FunctionPrototype = new JsObject(ObjectPrototype) { ClassName = "Function", IsPrototypeObject = true };
@@ -493,9 +837,18 @@ public sealed class JsRuntime
         {
             if (!_scriptCache.TryGetValue(code, out var chunk))
             {
-                var vmParser = new JsParser(code);
-                var vmProgram = vmParser.ParseProgram();
-                chunk = BytecodeCompiler.CompileScript(vmProgram);
+                if (_sharedScriptCache is not null && _sharedScriptCache.TryGet(code, out var shared))
+                {
+                    chunk = shared;
+                }
+                else
+                {
+                    var vmParser = new JsParser(code);
+                    var vmProgram = vmParser.ParseProgram();
+                    chunk = BytecodeCompiler.CompileScript(vmProgram);
+                    _sharedScriptCache?.Set(code, chunk);
+                }
+
                 if (_scriptCache.Count >= MaxScriptCacheEntries)
                 {
                     _scriptCache.Clear();
@@ -595,6 +948,113 @@ public sealed class JsRuntime
         }
     }
 
+    internal bool HasPendingAsyncFetches => _pendingAsyncFetches.Count > 0;
+
+    internal void EnqueueAsyncFetch(
+        Task<JsFetchResponse> task,
+        Action<JsFetchResponse> onSuccess,
+        Action<Exception> onError)
+    {
+        _pendingAsyncFetches.Add(new PendingAsyncFetch(task, onSuccess, onError));
+    }
+
+    internal int DrainCompletedAsyncFetches()
+    {
+        if (_pendingAsyncFetches.Count == 0)
+        {
+            return 0;
+        }
+
+        List<PendingAsyncFetch>? completed = null;
+        for (var i = _pendingAsyncFetches.Count - 1; i >= 0; i--)
+        {
+            var entry = _pendingAsyncFetches[i];
+            if (entry.Task.IsCompleted)
+            {
+                completed ??= [];
+                completed.Add(entry);
+                _pendingAsyncFetches.RemoveAt(i);
+            }
+        }
+
+        if (completed is null)
+        {
+            return 0;
+        }
+
+        completed.Reverse();
+        var ownsDrain = !_inDrain;
+        if (ownsDrain)
+        {
+            _inDrain = true;
+            StepCount = 0;
+            _drainTotalSteps = 0;
+        }
+
+        try
+        {
+            for (var i = 0; i < completed.Count; i++)
+            {
+                var entry = completed[i];
+                BeginDrainTurn();
+                try
+                {
+                    if (entry.Task.IsCompletedSuccessfully)
+                    {
+                        entry.OnSuccess(entry.Task.Result);
+                    }
+                    else if (entry.Task.IsFaulted)
+                    {
+                        entry.OnError(entry.Task.Exception?.InnerException ?? entry.Task.Exception ?? new Exception("Fetch failed"));
+                    }
+                    else
+                    {
+                        entry.OnError(new TaskCanceledException(entry.Task));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    var consoleEntry = new JsConsoleEntry("error", $"Async fetch callback error: {ex.Message}", DateTimeOffset.UtcNow);
+                    ConsoleLogs.Add(consoleEntry);
+                    Host.OnConsole?.Invoke(consoleEntry);
+                }
+            }
+        }
+        finally
+        {
+            if (ownsDrain)
+            {
+                _drainTotalSteps += StepCount;
+                _inDrain = false;
+            }
+        }
+
+        return completed.Count;
+    }
+
+    internal async Task WaitForAnyPendingAsyncFetchAsync(CancellationToken ct = default)
+    {
+        var count = _pendingAsyncFetches.Count;
+        if (count == 0)
+        {
+            return;
+        }
+
+        var tasks = new Task[count];
+        for (var i = 0; i < count; i++)
+        {
+            var t = _pendingAsyncFetches[i].Task;
+            if (t.IsCompleted)
+            {
+                return;
+            }
+
+            tasks[i] = t;
+        }
+
+        await Task.WhenAny(tasks).WaitAsync(ct).ConfigureAwait(false);
+    }
+
     public void DrainMicrotasks()
     {
         var ownsDrain = !_inDrain;
@@ -607,6 +1067,8 @@ public sealed class JsRuntime
 
         try
         {
+            DrainCompletedAsyncFetches();
+
             var guard = 0;
             while (_microtasks.Count > 0 && guard < 10_000)
             {
@@ -1650,6 +2112,9 @@ public sealed class JsRuntime
                 return JsValue.FromArray(jsArr);
             }
 
+            case JsJsonLiteralExpr jl:
+                return ParseJson(jl.RawJson);
+
             case JsObjectExpr objExpr:
             {
                 var obj = new JsObject(ObjectPrototype);
@@ -2354,6 +2819,26 @@ public sealed class JsRuntime
 
     // ---------- Function Invocation & Construction ----------
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal JsValue CallCompiledFast(JsFunction fn, JsBytecodeChunk compiled, JsValue thisArg, JsValue[] args)
+    {
+        TickStep();
+        if (_callDepth >= MaxCallDepth)
+        {
+            throw CreateJsException("RangeError", "Maximum call stack size exceeded.");
+        }
+
+        _callDepth++;
+        try
+        {
+            return _vm.InvokeFunction(fn, compiled, thisArg, args, isConstruct: false);
+        }
+        finally
+        {
+            _callDepth--;
+        }
+    }
+
     public JsValue Call(JsValue callee, JsValue thisArg, params JsValue[] args)
     {
         TickStep();
@@ -2731,17 +3216,13 @@ public sealed class JsRuntime
 
         if (value.AsObject?.NativeHost is JsSetStorage set)
         {
-            return [.. set.Items];
+            return set.SnapshotItems();
         }
 
         if (value.AsObject?.NativeHost is JsMapStorage map)
         {
-            var list = new List<JsValue>(map.Entries.Count);
-            foreach (var (k, v) in map.Entries)
-            {
-                list.Add(JsValue.FromArray(new JsArray([k, v], ArrayPrototype)));
-            }
-
+            var list = new List<JsValue>(map.Count);
+            map.CopyEntryArraysTo(list, ArrayPrototype);
             return list;
         }
 
@@ -2953,50 +3434,165 @@ public sealed class JsRuntime
 
     public JsValue ParseJson(string json)
     {
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(json.Length);
+        byte[]? rented = null;
         try
         {
-            using var doc = JsonDocument.Parse(json);
-            return ConvertJsonElement(doc.RootElement);
+            Span<byte> utf8Buf = maxBytes <= 512
+                ? stackalloc byte[512]
+                : (rented = ArrayPool<byte>.Shared.Rent(maxBytes));
+            var byteCount = Encoding.UTF8.GetBytes(json, utf8Buf);
+            var reader = new Utf8JsonReader(utf8Buf[..byteCount]);
+            if (!reader.Read())
+            {
+                throw CreateJsException("SyntaxError", "JSON.parse: Unexpected end of JSON input");
+            }
+
+            var useCaches = json.Length >= 256;
+            Dictionary<string, string>? keyIntern = useCaches ? new Dictionary<string, string>(StringComparer.Ordinal) : null;
+            JsonShapeEdge[]? shapeCache = useCaches ? new JsonShapeEdge[JsonShapeCacheSize] : null;
+            var result = ReadJsonValue(ref reader, keyIntern, shapeCache);
+            if (reader.Read())
+            {
+                throw CreateJsException("SyntaxError", "JSON.parse: Unexpected token after JSON value");
+            }
+
+            return result;
         }
         catch (JsonException ex)
         {
             throw CreateJsException("SyntaxError", $"JSON.parse: {ex.Message}");
         }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
-    private JsValue ConvertJsonElement(JsonElement el) => el.ValueKind switch
-    {
-        JsonValueKind.Undefined => JsValue.Undefined,
-        JsonValueKind.Null => JsValue.Null,
-        JsonValueKind.True => JsValue.True,
-        JsonValueKind.False => JsValue.False,
-        JsonValueKind.Number => JsValue.FromNumber(el.GetDouble()),
-        JsonValueKind.String => JsValue.FromString(el.GetString()),
-        JsonValueKind.Array => ConvertJsonArray(el),
-        JsonValueKind.Object => ConvertJsonObject(el),
-        _ => JsValue.Undefined,
-    };
+    private const int JsonShapeCacheSize = 1024;
 
-    private JsValue ConvertJsonArray(JsonElement el)
+    private struct JsonShapeEdge
     {
-        var arr = new JsArray(ArrayPrototype);
-        foreach (var item in el.EnumerateArray())
-        {
-            arr.Items.Add(ConvertJsonElement(item));
-        }
-
-        return JsValue.FromArray(arr);
+        public int FromShapeId;
+        public string? Key;
+        public JsShape? ToShape;
+        public int Slot;
     }
 
-    private JsValue ConvertJsonObject(JsonElement el)
+    private static string InternJsonKey(
+        ref Utf8JsonReader reader,
+        Dictionary<string, string>? keyIntern)
     {
-        var obj = new JsObject(ObjectPrototype);
-        foreach (var prop in el.EnumerateObject())
+        if (keyIntern is null)
         {
-            obj.DefineValue(prop.Name, ConvertJsonElement(prop.Value));
+            return reader.GetString()!;
         }
 
-        return JsValue.FromObject(obj);
+        if (!reader.ValueIsEscaped && reader.ValueSpan.Length <= 64)
+        {
+            Span<char> chars = stackalloc char[64];
+            if (Encoding.UTF8.TryGetChars(reader.ValueSpan, chars, out var charCount))
+            {
+                var span = chars[..charCount];
+                var keyLookup = keyIntern.GetAlternateLookup<ReadOnlySpan<char>>();
+                if (keyLookup.TryGetValue(span, out var existing))
+                {
+                    return existing;
+                }
+
+                var created = new string(span);
+                keyIntern[created] = created;
+                return created;
+            }
+        }
+
+        var raw = reader.GetString()!;
+        if (keyIntern.TryGetValue(raw, out var interned))
+        {
+            return interned;
+        }
+
+        keyIntern[raw] = raw;
+        return raw;
+    }
+
+    private JsValue ReadJsonValue(
+        ref Utf8JsonReader reader,
+        Dictionary<string, string>? keyIntern,
+        JsonShapeEdge[]? shapeCache)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.String:
+                return reader.ValueSpan.IsEmpty ? JsValue.EmptyString : JsValue.FromString(reader.GetString());
+            case JsonTokenType.Number:
+                return JsValue.FromNumber(reader.GetDouble());
+            case JsonTokenType.True:
+                return JsValue.True;
+            case JsonTokenType.False:
+                return JsValue.False;
+            case JsonTokenType.Null:
+                return JsValue.Null;
+            case JsonTokenType.StartArray:
+            {
+                var arr = new JsArray(ArrayPrototype);
+                var items = arr.Items;
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                {
+                    items.Add(ReadJsonValue(ref reader, keyIntern, shapeCache));
+                }
+
+                return JsValue.FromArray(arr);
+            }
+            case JsonTokenType.StartObject:
+            {
+                var obj = new JsObject(ObjectPrototype);
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                {
+                    var key = InternJsonKey(ref reader, keyIntern);
+                    reader.Read();
+                    var val = ReadJsonValue(ref reader, keyIntern, shapeCache);
+
+                    var shape = obj.FastShape;
+                    if (shapeCache is not null && shape is not null && shape.SlotCount < JsShape.MaxFastProperties)
+                    {
+                        var fromId = shape.ShapeId;
+                        var edgeIdx = ((fromId * 31) ^ RuntimeHelpers.GetHashCode(key)) & (JsonShapeCacheSize - 1);
+                        ref var edge = ref shapeCache[edgeIdx];
+                        if (edge.FromShapeId == fromId && ReferenceEquals(edge.Key, key))
+                        {
+                            obj.TryFastTransitionSet(edge.ToShape!, edge.Slot, val);
+                            continue;
+                        }
+
+                        var next = shape.GetOrAddTransition(key, out var slot);
+                        if (ReferenceEquals(next, shape))
+                        {
+                            obj.FastSetSlot(slot, val);
+                        }
+                        else
+                        {
+                            edge.FromShapeId = fromId;
+                            edge.Key = key;
+                            edge.ToShape = next;
+                            edge.Slot = slot;
+                            obj.TryFastTransitionSet(next, slot, val);
+                        }
+
+                        continue;
+                    }
+
+                    obj.DefineValue(key, val);
+                }
+
+                return JsValue.FromObject(obj);
+            }
+            default:
+                throw new JsonException($"Unexpected token {reader.TokenType}");
+        }
     }
 
     private string? StringifyJson(JsValue value, JsValue? replacer, string? indent)
@@ -3015,19 +3611,45 @@ public sealed class JsRuntime
 
         using var writer = new Utf8JsonWriter(buffer, options);
         var visited = new HashSet<JsObject>(ReferenceEqualityComparer.Instance);
-        WriteJsonValue(writer, string.Empty, value, replacer, visited);
+        var checkProtoToJson = ObjectPrototype.HasProperty("toJSON") || ArrayPrototype.HasProperty("toJSON");
+        WriteJsonValue(writer, string.Empty, value, replacer, visited, checkProtoToJson);
         writer.Flush();
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
-    private void WriteJsonValue(Utf8JsonWriter writer, string key, JsValue value, JsValue? replacer, HashSet<JsObject> visited)
+    private void WriteJsonValue(Utf8JsonWriter writer, string key, JsValue value, JsValue? replacer, HashSet<JsObject> visited, bool checkProtoToJson)
     {
         if (value.AsObject is { } toJsonTarget)
         {
-            var toJson = toJsonTarget.GetProperty("toJSON", this);
-            if (toJson.IsCallable)
+            if (checkProtoToJson ||
+                (!ReferenceEquals(toJsonTarget.Prototype, ObjectPrototype) && !ReferenceEquals(toJsonTarget.Prototype, ArrayPrototype)))
             {
-                value = Call(toJson, value, JsValue.FromString(key));
+                var toJson = toJsonTarget.GetProperty("toJSON", this);
+                if (toJson.IsCallable)
+                {
+                    value = Call(toJson, value, JsValue.FromString(key));
+                }
+            }
+            else if (toJsonTarget.FastShape is { } fastShape)
+            {
+                if (fastShape.TryGetSlot("toJSON", out var toJsonSlot))
+                {
+                    var toJson = toJsonTarget.FastGetSlot(toJsonSlot);
+                    if (toJson.IsCallable)
+                    {
+                        value = Call(toJson, value, JsValue.FromString(key));
+                    }
+                }
+            }
+            else if (toJsonTarget.RawDictionary is { } dict && dict.TryGetValue("toJSON", out var toJsonDesc))
+            {
+                var toJson = toJsonDesc.IsAccessor
+                    ? toJsonTarget.GetProperty("toJSON", this)
+                    : toJsonDesc.Value;
+                if (toJson.IsCallable)
+                {
+                    value = Call(toJson, value, JsValue.FromString(key));
+                }
             }
         }
 
@@ -3078,10 +3700,11 @@ public sealed class JsRuntime
                     throw CreateJsException("TypeError", "Converting circular structure to JSON");
                 }
 
+                var hasReplacer = replacer is { IsCallable: true };
                 writer.WriteStartArray();
                 for (var i = 0; i < arr.Items.Count; i++)
                 {
-                    WriteJsonValue(writer, i.ToString(CultureInfo.InvariantCulture), arr.Items[i], replacer, visited);
+                    WriteJsonValue(writer, hasReplacer || checkProtoToJson ? JsValue.FormatInt(i) : string.Empty, arr.Items[i], replacer, visited, checkProtoToJson);
                 }
 
                 writer.WriteEndArray();
@@ -3108,21 +3731,44 @@ public sealed class JsRuntime
                 }
 
                 writer.WriteStartObject();
-                foreach (var propKey in obj.OwnEnumerableKeys())
+                if (obj.TryGetFastLayout(out var fastKeys, out var fastSlots))
                 {
-                    if (allowedKeys is not null && !allowedKeys.Contains(propKey))
+                    for (var i = 0; i < fastKeys.Length; i++)
                     {
-                        continue;
-                    }
+                        var propKey = fastKeys[i];
+                        if (propKey.StartsWith('\0') || (allowedKeys is not null && !allowedKeys.Contains(propKey)))
+                        {
+                            continue;
+                        }
 
-                    var propVal = obj.GetProperty(propKey, this);
-                    if (propVal.IsUndefined || propVal.IsFunction)
+                        var propVal = fastSlots[i];
+                        if (propVal.IsUndefined || propVal.IsFunction)
+                        {
+                            continue;
+                        }
+
+                        writer.WritePropertyName(propKey);
+                        WriteJsonValue(writer, propKey, propVal, replacer, visited, checkProtoToJson);
+                    }
+                }
+                else
+                {
+                    foreach (var propKey in obj.OwnEnumerableKeys())
                     {
-                        continue;
-                    }
+                        if (allowedKeys is not null && !allowedKeys.Contains(propKey))
+                        {
+                            continue;
+                        }
 
-                    writer.WritePropertyName(propKey);
-                    WriteJsonValue(writer, propKey, propVal, replacer, visited);
+                        var propVal = obj.GetProperty(propKey, this);
+                        if (propVal.IsUndefined || propVal.IsFunction)
+                        {
+                            continue;
+                        }
+
+                        writer.WritePropertyName(propKey);
+                        WriteJsonValue(writer, propKey, propVal, replacer, visited, checkProtoToJson);
+                    }
                 }
 
                 writer.WriteEndObject();
@@ -3146,29 +3792,11 @@ public sealed class JsRuntime
             throw CreateJsException("SyntaxError", $"Invalid regular expression: {ex.Message}");
         }
 
-        var obj = new JsObject(RegExpPrototype)
+        return JsValue.FromObject(new JsObject(RegExpPrototype)
         {
             ClassName = "RegExp",
             NativeHost = host,
-        };
-        obj.DefineValue("source", JsValue.FromString(pattern), writable: false);
-        obj.DefineValue("flags", JsValue.FromString(flags), writable: false);
-        obj.DefineValue("global", JsValue.FromBoolean(host.Global), writable: false);
-        obj.DefineValue("ignoreCase", JsValue.FromBoolean(host.IgnoreCase), writable: false);
-        obj.DefineValue("multiline", JsValue.FromBoolean(host.Multiline), writable: false);
-        obj.DefineAccessor(
-            "lastIndex",
-            (_, self, _) => self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromNumber(h.LastIndex) : JsValue.Zero,
-            (_, self, args) =>
-            {
-                if (self.AsObject?.NativeHost is JsRegExpHost h)
-                {
-                    h.LastIndex = args.Length > 0 ? Math.Max(0, args[0].ToInt32()) : 0;
-                }
-
-                return JsValue.Undefined;
-            });
-        return JsValue.FromObject(obj);
+        });
     }
 
     // ---------- Built-in Registration ----------
@@ -3305,16 +3933,40 @@ public sealed class JsRuntime
             {
                 if (args[0].AsObject is { } o)
                 {
-                    foreach (var k in o.OwnEnumerableKeys())
+                    if (o.TryGetFastLayout(out var fastKeys, out _))
                     {
-                        arr.Items.Add(JsValue.FromString(k));
+                        for (var i = 0; i < fastKeys.Length; i++)
+                        {
+                            var k = fastKeys[i];
+                            if (!k.StartsWith('\0'))
+                            {
+                                arr.Items.Add(JsValue.FromString(k));
+                            }
+                        }
+                    }
+                    else if (o.GetType() == typeof(JsObject) && o.RawDictionary is { } dict)
+                    {
+                        foreach (var kv in dict)
+                        {
+                            if (kv.Value.Enumerable && !kv.Key.StartsWith('\0'))
+                            {
+                                arr.Items.Add(JsValue.FromString(kv.Key));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (var k in o.OwnEnumerableKeys())
+                        {
+                            arr.Items.Add(JsValue.FromString(k));
+                        }
                     }
                 }
                 else if (args[0].IsString && args[0].StringValue is { } strKeyVal)
                 {
                     for (var i = 0; i < strKeyVal.Length; i++)
                     {
-                        arr.Items.Add(JsValue.FromString(i.ToString(CultureInfo.InvariantCulture)));
+                        arr.Items.Add(JsValue.FromString(JsValue.FormatInt(i)));
                     }
                 }
             }
@@ -3327,9 +3979,22 @@ public sealed class JsRuntime
             var arr = new JsArray(ArrayPrototype);
             if (args.Length > 0 && args[0].AsObject is { } o)
             {
-                foreach (var k in o.OwnEnumerableKeys())
+                if (o.TryGetFastLayout(out var fastKeys, out var fastSlots))
                 {
-                    arr.Items.Add(o.GetProperty(k, rt));
+                    for (var i = 0; i < fastKeys.Length; i++)
+                    {
+                        if (!fastKeys[i].StartsWith('\0'))
+                        {
+                            arr.Items.Add(fastSlots[i]);
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var k in o.OwnEnumerableKeys())
+                    {
+                        arr.Items.Add(o.GetProperty(k, rt));
+                    }
                 }
             }
 
@@ -3341,9 +4006,23 @@ public sealed class JsRuntime
             var arr = new JsArray(ArrayPrototype);
             if (args.Length > 0 && args[0].AsObject is { } o)
             {
-                foreach (var k in o.OwnEnumerableKeys())
+                if (o.TryGetFastLayout(out var fastKeys, out var fastSlots))
                 {
-                    arr.Items.Add(JsValue.FromArray(new JsArray([JsValue.FromString(k), o.GetProperty(k, rt)], ArrayPrototype)));
+                    for (var i = 0; i < fastKeys.Length; i++)
+                    {
+                        var k = fastKeys[i];
+                        if (!k.StartsWith('\0'))
+                        {
+                            arr.Items.Add(JsValue.FromArray(new JsArray([JsValue.FromString(k), fastSlots[i]], ArrayPrototype)));
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var k in o.OwnEnumerableKeys())
+                    {
+                        arr.Items.Add(JsValue.FromArray(new JsArray([JsValue.FromString(k), o.GetProperty(k, rt)], ArrayPrototype)));
+                    }
                 }
             }
 
@@ -3379,9 +4058,23 @@ public sealed class JsRuntime
             {
                 if (args[i].AsObject is { } src)
                 {
-                    foreach (var k in src.OwnEnumerableKeys())
+                    if (src.TryGetFastLayout(out var fastKeys, out var fastSlots))
                     {
-                        target.SetProperty(k, src.GetProperty(k, rt), rt);
+                        for (var j = 0; j < fastKeys.Length; j++)
+                        {
+                            var k = fastKeys[j];
+                            if (!k.StartsWith('\0'))
+                            {
+                                target.SetProperty(k, fastSlots[j], rt);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (var k in src.OwnEnumerableKeys())
+                        {
+                            target.SetProperty(k, src.GetProperty(k, rt), rt);
+                        }
                     }
                 }
             }
@@ -3762,11 +4455,12 @@ public sealed class JsRuntime
 
         ArrayPrototype.DefineMethod("slice", (rt, self, args) =>
         {
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
             var len = items.Count;
             var start = args.Length > 0 && !args[0].IsUndefined ? ClampIndex(args[0].ToInt32(), len) : 0;
             var end = args.Length > 1 && !args[1].IsUndefined ? ClampIndex(args[1].ToInt32(), len) : len;
-            var res = new JsArray(ArrayPrototype);
+            var count = Math.Max(0, end - start);
+            var res = new JsArray(count, ArrayPrototype);
             for (var i = start; i < end; i++)
             {
                 res.Items.Add(items[i]);
@@ -3824,7 +4518,7 @@ public sealed class JsRuntime
         ArrayPrototype.DefineMethod("join", (rt, self, args) =>
         {
             var sep = args.Length > 0 && !args[0].IsUndefined ? rt.ToJsString(args[0]) : ",";
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
             var sb = new StringBuilder();
             for (var i = 0; i < items.Count; i++)
             {
@@ -3881,7 +4575,7 @@ public sealed class JsRuntime
         ArrayPrototype.DefineMethod("indexOf", (rt, self, args) =>
         {
             var target = args.Length > 0 ? args[0] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
             var from = args.Length > 1 ? ClampIndex(args[1].ToInt32(), items.Count) : 0;
             for (var i = from; i < items.Count; i++)
             {
@@ -3897,7 +4591,7 @@ public sealed class JsRuntime
         ArrayPrototype.DefineMethod("lastIndexOf", (rt, self, args) =>
         {
             var target = args.Length > 0 ? args[0] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
             var from = args.Length > 1 ? Math.Min(items.Count - 1, args[1].ToInt32() < 0 ? items.Count + args[1].ToInt32() : args[1].ToInt32()) : items.Count - 1;
             for (var i = from; i >= 0; i--)
             {
@@ -3913,7 +4607,7 @@ public sealed class JsRuntime
         ArrayPrototype.DefineMethod("includes", (rt, self, args) =>
         {
             var target = args.Length > 0 ? args[0] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
             var from = args.Length > 1 ? ClampIndex(args[1].ToInt32(), items.Count) : 0;
             for (var i = from; i < items.Count; i++)
             {
@@ -3928,7 +4622,7 @@ public sealed class JsRuntime
 
         ArrayPrototype.DefineMethod("at", (rt, self, args) =>
         {
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
             var idx = args.Length > 0 ? args[0].ToInt32() : 0;
             if (idx < 0) idx += items.Count;
             return idx >= 0 && idx < items.Count ? items[idx] : JsValue.Undefined;
@@ -3939,10 +4633,27 @@ public sealed class JsRuntime
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.Undefined;
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
-            for (var i = 0; i < items.Count; i++)
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            if (fn.FunctionValue is { CompiledChunk: JsBytecodeChunk compiled } jsFn)
             {
-                rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self);
+                for (var i = 0; i < count && i < items.Count; i++)
+                {
+                    cbArgs[0] = items[i];
+                    cbArgs[1] = JsValue.FromNumber(i);
+                    rt.CallCompiledFast(jsFn, compiled, thisArg, cbArgs);
+                }
+            }
+            else
+            {
+                for (var i = 0; i < count && i < items.Count; i++)
+                {
+                    cbArgs[0] = items[i];
+                    cbArgs[1] = JsValue.FromNumber(i);
+                    rt.Call(fn, thisArg, cbArgs);
+                }
             }
 
             return JsValue.Undefined;
@@ -3950,14 +4661,31 @@ public sealed class JsRuntime
 
         ArrayPrototype.DefineMethod("map", (rt, self, args) =>
         {
-            var items = rt.GetIterableValues(self);
-            var res = new JsArray(items.Count, ArrayPrototype);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
+            var res = new JsArray(count, ArrayPrototype);
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.FromArray(res);
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            for (var i = 0; i < items.Count; i++)
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            if (fn.FunctionValue is { CompiledChunk: JsBytecodeChunk compiled } jsFn)
             {
-                res.Items.Add(rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self));
+                for (var i = 0; i < count && i < items.Count; i++)
+                {
+                    cbArgs[0] = items[i];
+                    cbArgs[1] = JsValue.FromNumber(i);
+                    res.Items.Add(rt.CallCompiledFast(jsFn, compiled, thisArg, cbArgs));
+                }
+            }
+            else
+            {
+                for (var i = 0; i < count && i < items.Count; i++)
+                {
+                    cbArgs[0] = items[i];
+                    cbArgs[1] = JsValue.FromNumber(i);
+                    res.Items.Add(rt.Call(fn, thisArg, cbArgs));
+                }
             }
 
             return JsValue.FromArray(res);
@@ -3965,16 +4693,38 @@ public sealed class JsRuntime
 
         ArrayPrototype.DefineMethod("filter", (rt, self, args) =>
         {
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
             var res = new JsArray(ArrayPrototype);
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.FromArray(res);
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            for (var i = 0; i < items.Count; i++)
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            if (fn.FunctionValue is { CompiledChunk: JsBytecodeChunk compiled } jsFn)
             {
-                if (rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self).ToBoolean())
+                for (var i = 0; i < count && i < items.Count; i++)
                 {
-                    res.Items.Add(items[i]);
+                    var item = items[i];
+                    cbArgs[0] = item;
+                    cbArgs[1] = JsValue.FromNumber(i);
+                    if (rt.CallCompiledFast(jsFn, compiled, thisArg, cbArgs).ToBoolean())
+                    {
+                        res.Items.Add(item);
+                    }
+                }
+            }
+            else
+            {
+                for (var i = 0; i < count && i < items.Count; i++)
+                {
+                    var item = items[i];
+                    cbArgs[0] = item;
+                    cbArgs[1] = JsValue.FromNumber(i);
+                    if (rt.Call(fn, thisArg, cbArgs).ToBoolean())
+                    {
+                        res.Items.Add(item);
+                    }
                 }
             }
 
@@ -3986,12 +4736,18 @@ public sealed class JsRuntime
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.Undefined;
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
-            for (var i = 0; i < items.Count; i++)
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            for (var i = 0; i < count && i < items.Count; i++)
             {
-                if (rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self).ToBoolean())
+                var item = items[i];
+                cbArgs[0] = item;
+                cbArgs[1] = JsValue.FromNumber(i);
+                if (rt.Call(fn, thisArg, cbArgs).ToBoolean())
                 {
-                    return items[i];
+                    return item;
                 }
             }
 
@@ -4003,10 +4759,15 @@ public sealed class JsRuntime
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.FromNumber(-1);
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
-            for (var i = 0; i < items.Count; i++)
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            for (var i = 0; i < count && i < items.Count; i++)
             {
-                if (rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self).ToBoolean())
+                cbArgs[0] = items[i];
+                cbArgs[1] = JsValue.FromNumber(i);
+                if (rt.Call(fn, thisArg, cbArgs).ToBoolean())
                 {
                     return JsValue.FromNumber(i);
                 }
@@ -4020,10 +4781,15 @@ public sealed class JsRuntime
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.False;
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
-            for (var i = 0; i < items.Count; i++)
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            for (var i = 0; i < count && i < items.Count; i++)
             {
-                if (rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self).ToBoolean())
+                cbArgs[0] = items[i];
+                cbArgs[1] = JsValue.FromNumber(i);
+                if (rt.Call(fn, thisArg, cbArgs).ToBoolean())
                 {
                     return JsValue.True;
                 }
@@ -4037,10 +4803,15 @@ public sealed class JsRuntime
             if (args.Length == 0 || !args[0].IsCallable) return JsValue.True;
             var fn = args[0];
             var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-            var items = rt.GetIterableValues(self);
-            for (var i = 0; i < items.Count; i++)
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
+            var cbArgs = new JsValue[3];
+            cbArgs[2] = self;
+            for (var i = 0; i < count && i < items.Count; i++)
             {
-                if (!rt.Call(fn, thisArg, items[i], JsValue.FromNumber(i), self).ToBoolean())
+                cbArgs[0] = items[i];
+                cbArgs[1] = JsValue.FromNumber(i);
+                if (!rt.Call(fn, thisArg, cbArgs).ToBoolean())
                 {
                     return JsValue.False;
                 }
@@ -4052,7 +4823,8 @@ public sealed class JsRuntime
         ArrayPrototype.DefineMethod("reduce", (rt, self, args) =>
         {
             if (args.Length == 0 || !args[0].IsCallable) throw rt.CreateJsException("TypeError", "reduce callback is not a function");
-            var items = rt.GetIterableValues(self);
+            var items = self.ArrayValue is { } selfArr ? selfArr.Items : rt.GetIterableValues(self);
+            var count = items.Count;
             var fn = args[0];
             var start = 0;
             JsValue acc;
@@ -4060,7 +4832,7 @@ public sealed class JsRuntime
             {
                 acc = args[1];
             }
-            else if (items.Count > 0)
+            else if (count > 0)
             {
                 acc = items[0];
                 start = 1;
@@ -4070,9 +4842,27 @@ public sealed class JsRuntime
                 throw rt.CreateJsException("TypeError", "Reduce of empty array with no initial value");
             }
 
-            for (var i = start; i < items.Count; i++)
+            var cbArgs = new JsValue[4];
+            cbArgs[3] = self;
+            if (fn.FunctionValue is { CompiledChunk: JsBytecodeChunk compiled } jsFn)
             {
-                acc = rt.Call(fn, JsValue.Undefined, acc, items[i], JsValue.FromNumber(i), self);
+                for (var i = start; i < count && i < items.Count; i++)
+                {
+                    cbArgs[0] = acc;
+                    cbArgs[1] = items[i];
+                    cbArgs[2] = JsValue.FromNumber(i);
+                    acc = rt.CallCompiledFast(jsFn, compiled, JsValue.Undefined, cbArgs);
+                }
+            }
+            else
+            {
+                for (var i = start; i < count && i < items.Count; i++)
+                {
+                    cbArgs[0] = acc;
+                    cbArgs[1] = items[i];
+                    cbArgs[2] = JsValue.FromNumber(i);
+                    acc = rt.Call(fn, JsValue.Undefined, cbArgs);
+                }
             }
 
             return acc;
@@ -4578,15 +5368,16 @@ public sealed class JsRuntime
             {
                 if (replacement.IsCallable)
                 {
-                    var cbArgs = new List<JsValue>(m.Groups.Count + 2);
-                    for (var g = 0; g < m.Groups.Count; g++)
+                    var groupCount = m.Groups.Count;
+                    var cbArgs = new JsValue[groupCount + 2];
+                    for (var g = 0; g < groupCount; g++)
                     {
-                        cbArgs.Add(m.Groups[g].Success ? JsValue.FromString(m.Groups[g].Value) : JsValue.Undefined);
+                        cbArgs[g] = m.Groups[g].Success ? JsValue.FromString(m.Groups[g].Value) : JsValue.Undefined;
                     }
 
-                    cbArgs.Add(JsValue.FromNumber(m.Index));
-                    cbArgs.Add(JsValue.FromString(s));
-                    return rt.ToJsString(rt.Call(replacement, JsValue.Undefined, [.. cbArgs]));
+                    cbArgs[groupCount] = JsValue.FromNumber(m.Index);
+                    cbArgs[groupCount + 1] = JsValue.FromString(s);
+                    return rt.ToJsString(rt.Call(replacement, JsValue.Undefined, cbArgs));
                 }
 
                 return ExpandReplacementPattern(rt.ToJsString(replacement), m, s);
@@ -5332,10 +6123,36 @@ public sealed class JsRuntime
 
     private void RegisterRegExpBuiltin()
     {
+        RegExpPrototype.DefineAccessor("source", (_, self, _) =>
+            self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromString(h.Pattern) : JsValue.FromString("(?:)"), enumerable: false);
+        RegExpPrototype.DefineAccessor("flags", (_, self, _) =>
+            self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromString(h.Flags) : JsValue.EmptyString, enumerable: false);
+        RegExpPrototype.DefineAccessor("global", (_, self, _) =>
+            self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromBoolean(h.Global) : JsValue.False, enumerable: false);
+        RegExpPrototype.DefineAccessor("ignoreCase", (_, self, _) =>
+            self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromBoolean(h.IgnoreCase) : JsValue.False, enumerable: false);
+        RegExpPrototype.DefineAccessor("multiline", (_, self, _) =>
+            self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromBoolean(h.Multiline) : JsValue.False, enumerable: false);
+        RegExpPrototype.DefineAccessor(
+            "lastIndex",
+            (_, self, _) => self.AsObject?.NativeHost is JsRegExpHost h ? JsValue.FromNumber(h.LastIndex) : JsValue.Zero,
+            (_, self, args) =>
+            {
+                if (self.AsObject?.NativeHost is JsRegExpHost h)
+                {
+                    h.LastIndex = args.Length > 0 ? Math.Max(0, args[0].ToInt32()) : 0;
+                }
+
+                return JsValue.Undefined;
+            },
+            enumerable: false);
+
         RegExpPrototype.DefineMethod("test", (rt, self, args) =>
         {
             if (self.AsObject?.NativeHost is not JsRegExpHost re) return JsValue.False;
-            var input = args.Length > 0 ? rt.ToJsString(args[0]) : string.Empty;
+            var input = args.Length > 0
+                ? (args[0].StringValue ?? rt.ToJsString(args[0]))
+                : string.Empty;
             var start = (re.Global || re.Sticky) ? re.LastIndex : 0;
             if (start > input.Length)
             {
@@ -5401,14 +6218,12 @@ public sealed class JsRuntime
     {
         // Map
         MapPrototype.DefineAccessor("size", (_, self, _) =>
-            self.AsObject?.NativeHost is JsMapStorage m ? JsValue.FromNumber(m.Entries.Count) : JsValue.Zero);
+            self.AsObject?.NativeHost is JsMapStorage m ? JsValue.FromNumber(m.Count) : JsValue.Zero);
 
         MapPrototype.DefineMethod("get", (_, self, args) =>
         {
             if (self.AsObject?.NativeHost is not JsMapStorage m) return JsValue.Undefined;
-            var key = args.Length > 0 ? args[0] : JsValue.Undefined;
-            var idx = m.FindIndex(key);
-            return idx >= 0 ? m.Entries[idx].Value : JsValue.Undefined;
+            return m.TryGet(args.Length > 0 ? args[0] : JsValue.Undefined, out var val) ? val : JsValue.Undefined;
         });
 
         MapPrototype.DefineMethod("set", (_, self, args) =>
@@ -5416,27 +6231,19 @@ public sealed class JsRuntime
             if (self.AsObject?.NativeHost is not JsMapStorage m) return self;
             var key = args.Length > 0 ? args[0] : JsValue.Undefined;
             var val = args.Length > 1 ? args[1] : JsValue.Undefined;
-            var idx = m.FindIndex(key);
-            if (idx >= 0) m.Entries[idx] = (key, val);
-            else m.Entries.Add((key, val));
+            m.Set(key, val);
             return self;
         });
 
         MapPrototype.DefineMethod("has", (_, self, args) =>
-            self.AsObject?.NativeHost is JsMapStorage m && m.FindIndex(args.Length > 0 ? args[0] : JsValue.Undefined) >= 0 ? JsValue.True : JsValue.False);
+            self.AsObject?.NativeHost is JsMapStorage m && m.Has(args.Length > 0 ? args[0] : JsValue.Undefined) ? JsValue.True : JsValue.False);
 
         MapPrototype.DefineMethod("delete", (_, self, args) =>
-        {
-            if (self.AsObject?.NativeHost is not JsMapStorage m) return JsValue.False;
-            var idx = m.FindIndex(args.Length > 0 ? args[0] : JsValue.Undefined);
-            if (idx < 0) return JsValue.False;
-            m.Entries.RemoveAt(idx);
-            return JsValue.True;
-        });
+            self.AsObject?.NativeHost is JsMapStorage m && m.Delete(args.Length > 0 ? args[0] : JsValue.Undefined) ? JsValue.True : JsValue.False);
 
         MapPrototype.DefineMethod("clear", (_, self, _) =>
         {
-            if (self.AsObject?.NativeHost is JsMapStorage m) m.Entries.Clear();
+            if (self.AsObject?.NativeHost is JsMapStorage m) m.Clear();
             return JsValue.Undefined;
         });
 
@@ -5445,9 +6252,15 @@ public sealed class JsRuntime
             if (self.AsObject?.NativeHost is JsMapStorage m && args.Length > 0 && args[0].IsCallable)
             {
                 var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-                foreach (var (k, v) in m.Entries.ToArray())
+                var snapshot = m.SnapshotEntries();
+                var cbArgs = new JsValue[3];
+                cbArgs[2] = self;
+                for (var i = 0; i < snapshot.Count; i++)
                 {
-                    rt.Call(args[0], thisArg, v, k, self);
+                    var (k, v) = snapshot[i];
+                    cbArgs[0] = v;
+                    cbArgs[1] = k;
+                    rt.Call(args[0], thisArg, cbArgs);
                 }
             }
 
@@ -5456,37 +6269,25 @@ public sealed class JsRuntime
 
         MapPrototype.DefineMethod("keys", (_, self, _) =>
         {
-            var res = new JsArray(ArrayPrototype);
-            if (self.AsObject?.NativeHost is JsMapStorage m)
-            {
-                foreach (var (k, _) in m.Entries) res.Items.Add(k);
-            }
-
+            if (self.AsObject?.NativeHost is not JsMapStorage m) return JsValue.FromArray(new JsArray(ArrayPrototype));
+            var res = new JsArray(m.Count, ArrayPrototype);
+            m.CopyKeysTo(res.Items);
             return JsValue.FromArray(res);
         });
 
         MapPrototype.DefineMethod("values", (_, self, _) =>
         {
-            var res = new JsArray(ArrayPrototype);
-            if (self.AsObject?.NativeHost is JsMapStorage m)
-            {
-                foreach (var (_, v) in m.Entries) res.Items.Add(v);
-            }
-
+            if (self.AsObject?.NativeHost is not JsMapStorage m) return JsValue.FromArray(new JsArray(ArrayPrototype));
+            var res = new JsArray(m.Count, ArrayPrototype);
+            m.CopyValuesTo(res.Items);
             return JsValue.FromArray(res);
         });
 
         MapPrototype.DefineMethod("entries", (_, self, _) =>
         {
-            var res = new JsArray(ArrayPrototype);
-            if (self.AsObject?.NativeHost is JsMapStorage m)
-            {
-                foreach (var (k, v) in m.Entries)
-                {
-                    res.Items.Add(JsValue.FromArray(new JsArray([k, v], ArrayPrototype)));
-                }
-            }
-
+            if (self.AsObject?.NativeHost is not JsMapStorage m) return JsValue.FromArray(new JsArray(ArrayPrototype));
+            var res = new JsArray(m.Count, ArrayPrototype);
+            m.CopyEntryArraysTo(res.Items, ArrayPrototype);
             return JsValue.FromArray(res);
         });
 
@@ -5504,9 +6305,7 @@ public sealed class JsRuntime
                     var pair = rt.GetIterableValues(entry);
                     if (pair.Count >= 2)
                     {
-                        var idx = storage.FindIndex(pair[0]);
-                        if (idx >= 0) storage.Entries[idx] = (pair[0], pair[1]);
-                        else storage.Entries.Add((pair[0], pair[1]));
+                        storage.Set(pair[0], pair[1]);
                     }
                 }
             }
@@ -5518,34 +6317,27 @@ public sealed class JsRuntime
 
         // Set
         SetPrototype.DefineAccessor("size", (_, self, _) =>
-            self.AsObject?.NativeHost is JsSetStorage s ? JsValue.FromNumber(s.Items.Count) : JsValue.Zero);
+            self.AsObject?.NativeHost is JsSetStorage s ? JsValue.FromNumber(s.Count) : JsValue.Zero);
 
         SetPrototype.DefineMethod("add", (_, self, args) =>
         {
             if (self.AsObject?.NativeHost is JsSetStorage s)
             {
-                var item = args.Length > 0 ? args[0] : JsValue.Undefined;
-                if (s.FindIndex(item) < 0) s.Items.Add(item);
+                s.Add(args.Length > 0 ? args[0] : JsValue.Undefined);
             }
 
             return self;
         });
 
         SetPrototype.DefineMethod("has", (_, self, args) =>
-            self.AsObject?.NativeHost is JsSetStorage s && s.FindIndex(args.Length > 0 ? args[0] : JsValue.Undefined) >= 0 ? JsValue.True : JsValue.False);
+            self.AsObject?.NativeHost is JsSetStorage s && s.Has(args.Length > 0 ? args[0] : JsValue.Undefined) ? JsValue.True : JsValue.False);
 
         SetPrototype.DefineMethod("delete", (_, self, args) =>
-        {
-            if (self.AsObject?.NativeHost is not JsSetStorage s) return JsValue.False;
-            var idx = s.FindIndex(args.Length > 0 ? args[0] : JsValue.Undefined);
-            if (idx < 0) return JsValue.False;
-            s.Items.RemoveAt(idx);
-            return JsValue.True;
-        });
+            self.AsObject?.NativeHost is JsSetStorage s && s.Delete(args.Length > 0 ? args[0] : JsValue.Undefined) ? JsValue.True : JsValue.False);
 
         SetPrototype.DefineMethod("clear", (_, self, _) =>
         {
-            if (self.AsObject?.NativeHost is JsSetStorage s) s.Items.Clear();
+            if (self.AsObject?.NativeHost is JsSetStorage s) s.Clear();
             return JsValue.Undefined;
         });
 
@@ -5554,9 +6346,15 @@ public sealed class JsRuntime
             if (self.AsObject?.NativeHost is JsSetStorage s && args.Length > 0 && args[0].IsCallable)
             {
                 var thisArg = args.Length > 1 ? args[1] : JsValue.Undefined;
-                foreach (var item in s.Items.ToArray())
+                var snapshot = s.SnapshotItems();
+                var cbArgs = new JsValue[3];
+                cbArgs[2] = self;
+                for (var i = 0; i < snapshot.Count; i++)
                 {
-                    rt.Call(args[0], thisArg, item, item, self);
+                    var item = snapshot[i];
+                    cbArgs[0] = item;
+                    cbArgs[1] = item;
+                    rt.Call(args[0], thisArg, cbArgs);
                 }
             }
 
@@ -5564,17 +6362,24 @@ public sealed class JsRuntime
         });
 
         SetPrototype.DefineMethod("values", (_, self, _) =>
-            self.AsObject?.NativeHost is JsSetStorage s ? JsValue.FromArray(new JsArray(s.Items, ArrayPrototype)) : JsValue.FromArray(new JsArray(ArrayPrototype)));
+        {
+            if (self.AsObject?.NativeHost is not JsSetStorage s) return JsValue.FromArray(new JsArray(ArrayPrototype));
+            var res = new JsArray(s.Count, ArrayPrototype);
+            s.CopyItemsTo(res.Items);
+            return JsValue.FromArray(res);
+        });
         SetPrototype.DefineMethod("keys", (_, self, _) =>
-            self.AsObject?.NativeHost is JsSetStorage s ? JsValue.FromArray(new JsArray(s.Items, ArrayPrototype)) : JsValue.FromArray(new JsArray(ArrayPrototype)));
+        {
+            if (self.AsObject?.NativeHost is not JsSetStorage s) return JsValue.FromArray(new JsArray(ArrayPrototype));
+            var res = new JsArray(s.Count, ArrayPrototype);
+            s.CopyItemsTo(res.Items);
+            return JsValue.FromArray(res);
+        });
         SetPrototype.DefineMethod("entries", (_, self, _) =>
         {
-            var res = new JsArray(ArrayPrototype);
-            if (self.AsObject?.NativeHost is JsSetStorage s)
-            {
-                foreach (var item in s.Items) res.Items.Add(JsValue.FromArray(new JsArray([item, item], ArrayPrototype)));
-            }
-
+            if (self.AsObject?.NativeHost is not JsSetStorage s) return JsValue.FromArray(new JsArray(ArrayPrototype));
+            var res = new JsArray(s.Count, ArrayPrototype);
+            s.CopyEntryArraysTo(res.Items, ArrayPrototype);
             return JsValue.FromArray(res);
         });
 
@@ -5589,7 +6394,7 @@ public sealed class JsRuntime
             {
                 foreach (var item in rt.GetIterableValues(args[0]))
                 {
-                    if (storage.FindIndex(item) < 0) storage.Items.Add(item);
+                    storage.Add(item);
                 }
             }
 
@@ -6477,9 +7282,9 @@ public sealed class JsRuntime
             var clonedMapStorage = new JsMapStorage();
             var clonedMap = new JsObject(MapPrototype) { ClassName = "Map", NativeHost = clonedMapStorage };
             seen[obj] = clonedMap;
-            foreach (var (k, v) in map.Entries)
+            foreach (var (k, v) in map.SnapshotEntries())
             {
-                clonedMapStorage.Entries.Add((StructuredCloneValue(k, seen), StructuredCloneValue(v, seen)));
+                clonedMapStorage.Set(StructuredCloneValue(k, seen), StructuredCloneValue(v, seen));
             }
 
             return JsValue.FromObject(clonedMap);
@@ -6490,9 +7295,9 @@ public sealed class JsRuntime
             var clonedSetStorage = new JsSetStorage();
             var clonedSet = new JsObject(SetPrototype) { ClassName = "Set", NativeHost = clonedSetStorage };
             seen[obj] = clonedSet;
-            foreach (var item in set.Items)
+            foreach (var item in set.SnapshotItems())
             {
-                clonedSetStorage.Items.Add(StructuredCloneValue(item, seen));
+                clonedSetStorage.Add(StructuredCloneValue(item, seen));
             }
 
             return JsValue.FromObject(clonedSet);
@@ -7593,6 +8398,32 @@ public sealed class JsRuntime
                 }
             }
 
+            void CompleteWithResponse(JsFetchResponse resp)
+            {
+                if (s.Aborted) return;
+                s.Status = resp.Status;
+                s.StatusText = resp.StatusText;
+                s.ResponseText = resp.Body;
+                s.ResponseUrl = resp.Url;
+                s.ResponseHeaders = resp.Headers.Comparer == StringComparer.OrdinalIgnoreCase
+                    ? resp.Headers
+                    : new Dictionary<string, string>(resp.Headers, StringComparer.OrdinalIgnoreCase);
+                s.ReadyState = 4;
+                FireXhrEvent(rt, self, s, "readystatechange");
+                FireXhrEvent(rt, self, s, "load");
+                FireXhrEvent(rt, self, s, "loadend");
+            }
+
+            void CompleteWithError()
+            {
+                if (s.Aborted) return;
+                s.ReadyState = 4;
+                s.Status = 0;
+                FireXhrEvent(rt, self, s, "readystatechange");
+                FireXhrEvent(rt, self, s, "error");
+                FireXhrEvent(rt, self, s, "loadend");
+            }
+
             void Perform()
             {
                 if (s.Aborted) return;
@@ -7605,33 +8436,43 @@ public sealed class JsRuntime
                     return;
                 }
 
+                JsFetchResponse resp;
                 try
                 {
-                    var resp = rt.Host.FetchSync(s.Url, s.Method, s.RequestHeaders.Count > 0 ? s.RequestHeaders : null, body);
-                    s.Status = resp.Status;
-                    s.StatusText = resp.StatusText;
-                    s.ResponseText = resp.Body;
-                    s.ResponseUrl = resp.Url;
-                    s.ResponseHeaders = new Dictionary<string, string>(resp.Headers, StringComparer.OrdinalIgnoreCase);
-                    s.ReadyState = 4;
+                    resp = rt.Host.FetchSync(s.Url, s.Method, s.RequestHeaders.Count > 0 ? s.RequestHeaders : null, body);
                 }
                 catch
                 {
-                    s.ReadyState = 4;
-                    s.Status = 0;
-                    FireXhrEvent(rt, self, s, "readystatechange");
-                    FireXhrEvent(rt, self, s, "error");
-                    FireXhrEvent(rt, self, s, "loadend");
+                    CompleteWithError();
                     return;
                 }
 
-                FireXhrEvent(rt, self, s, "readystatechange");
-                FireXhrEvent(rt, self, s, "load");
-                FireXhrEvent(rt, self, s, "loadend");
+                CompleteWithResponse(resp);
             }
 
-            if (s.Async) rt.EnqueueMicrotask(Perform);
-            else Perform();
+            if (s.Async && rt.Host.FetchAsync is not null)
+            {
+                try
+                {
+                    var reqHeaders = s.RequestHeaders.Count > 0
+                        ? new Dictionary<string, string>(s.RequestHeaders, StringComparer.OrdinalIgnoreCase)
+                        : null;
+                    var task = rt.Host.FetchAsync(s.Url, s.Method, reqHeaders, body);
+                    rt.EnqueueAsyncFetch(task, CompleteWithResponse, _ => CompleteWithError());
+                }
+                catch
+                {
+                    rt.EnqueueMicrotask(CompleteWithError);
+                }
+            }
+            else if (s.Async)
+            {
+                rt.EnqueueMicrotask(Perform);
+            }
+            else
+            {
+                Perform();
+            }
             return JsValue.Undefined;
         });
 

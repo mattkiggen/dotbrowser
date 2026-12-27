@@ -44,8 +44,7 @@ internal sealed class JsStyleObject : JsObject
         DefineMethod("getPropertyValue", (rt, _, args) =>
         {
             if (args.Length == 0) return JsValue.EmptyString;
-            var map = ParseInlineStyles();
-            return map.TryGetValue(rt.ToJsString(args[0]).Trim(), out var v) ? JsValue.FromString(v) : JsValue.EmptyString;
+            return TryGetInlineStyleValue(rt.ToJsString(args[0]).Trim(), out var v) ? JsValue.FromString(v) : JsValue.EmptyString;
         });
 
         DefineMethod("setProperty", (rt, _, args) =>
@@ -86,8 +85,7 @@ internal sealed class JsStyleObject : JsObject
         }
 
         var cssName = CamelToKebab(key);
-        var map = ParseInlineStyles();
-        return map.TryGetValue(cssName, out var v) ? JsValue.FromString(v) : JsValue.EmptyString;
+        return TryGetInlineStyleValue(cssName, out var v) ? JsValue.FromString(v) : JsValue.EmptyString;
     }
 
     public override void SetProperty(string key, JsValue value, JsRuntime? runtime = null, JsValue? receiver = null)
@@ -119,22 +117,64 @@ internal sealed class JsStyleObject : JsObject
         WriteInlineStyles(map);
     }
 
+    private bool TryGetInlineStyleValue(string propertyName, out string value)
+    {
+        value = string.Empty;
+        var raw = _element.GetAttribute("style");
+        if (string.IsNullOrWhiteSpace(raw) || string.IsNullOrEmpty(propertyName))
+        {
+            return false;
+        }
+        var target = propertyName.AsSpan();
+        var span = raw.AsSpan();
+        var found = false;
+        var i = 0;
+        var len = span.Length;
+        while (i < len)
+        {
+            var semi = span.Slice(i).IndexOf(';');
+            var segment = semi >= 0 ? span.Slice(i, semi) : span.Slice(i);
+            var colon = segment.IndexOf(':');
+            if (colon > 0)
+            {
+                var name = segment.Slice(0, colon).Trim();
+                if (name.Equals(target, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = segment.Slice(colon + 1).Trim().ToString();
+                    found = true;
+                }
+            }
+            if (semi < 0) break;
+            i += semi + 1;
+        }
+        return found;
+    }
+
     private Dictionary<string, string> ParseInlineStyles()
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var raw = _element.GetAttribute("style");
         if (string.IsNullOrWhiteSpace(raw)) return map;
 
-        foreach (var decl in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        var span = raw.AsSpan();
+        var i = 0;
+        var len = span.Length;
+        while (i < len)
         {
-            var colon = decl.IndexOf(':');
-            if (colon <= 0) continue;
-            var name = decl[..colon].Trim();
-            var val = decl[(colon + 1)..].Trim();
-            if (name.Length > 0)
+            var semi = span.Slice(i).IndexOf(';');
+            var segment = semi >= 0 ? span.Slice(i, semi) : span.Slice(i);
+            var colon = segment.IndexOf(':');
+            if (colon > 0)
             {
-                map[name] = val;
+                var name = segment.Slice(0, colon).Trim();
+                if (!name.IsEmpty)
+                {
+                    var val = segment.Slice(colon + 1).Trim();
+                    map[name.ToString()] = val.ToString();
+                }
             }
+            if (semi < 0) break;
+            i += semi + 1;
         }
 
         return map;
@@ -406,6 +446,9 @@ internal sealed class DomBindingContext
     private readonly Dictionary<DomElement, JsObject> _styleSheetWrappers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<DomDocument, JsValue> _adoptedStyleSheets = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<DomElement, (double Left, double Top)> _elementScroll = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<DomElement, JsObject> _styleWrappers = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<DomElement, JsObject> _datasetWrappers = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<DomElement, JsObject> _classListWrappers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<object, Dictionary<string, List<JsEventListenerEntry>>> _listeners = new(ReferenceEqualityComparer.Instance);
     private readonly List<JsMutationObserverHost> _mutationObservers = [];
 
@@ -680,13 +723,6 @@ internal sealed class DomBindingContext
                 _ => "Node",
             },
         };
-
-        if (node is DomElement el)
-        {
-            wrapper.DefineValue("style", JsValue.FromObject(new JsStyleObject(el, Runtime.ObjectPrototype, () => NotifyAttributeMutation(el, "style", null))));
-            wrapper.DefineValue("dataset", JsValue.FromObject(new JsDatasetObject(el, Runtime.ObjectPrototype, () => NotifyAttributeMutation(el, "data-*", null))));
-            wrapper.DefineValue("classList", JsValue.FromObject(CreateClassListObject(el)));
-        }
 
         _nodeWrappers[node] = wrapper;
         return wrapper;
@@ -1383,6 +1419,49 @@ internal sealed class DomBindingContext
             self.AsObject?.NativeHost is DomElement el && IsStyleSheetElement(el)
                 ? JsValue.FromObject(GetOrCreateStyleSheet(el))
                 : JsValue.Null);
+
+        ElementPrototype.DefineAccessor("style",
+            (_, self, _) =>
+            {
+                if (self.AsObject?.NativeHost is not DomElement el) return JsValue.Undefined;
+                if (!_styleWrappers.TryGetValue(el, out var styleObj))
+                {
+                    styleObj = new JsStyleObject(el, Runtime.ObjectPrototype, () => NotifyAttributeMutation(el, "style", null));
+                    _styleWrappers[el] = styleObj;
+                }
+                return JsValue.FromObject(styleObj);
+            },
+            (rt, self, args) =>
+            {
+                if (self.AsObject?.NativeHost is DomElement el && args.Length > 0)
+                {
+                    el.SetAttribute("style", rt.ToJsString(args[0]));
+                    NotifyAttributeMutation(el, "style", null);
+                }
+                return JsValue.Undefined;
+            });
+
+        ElementPrototype.DefineAccessor("dataset", (_, self, _) =>
+        {
+            if (self.AsObject?.NativeHost is not DomElement el) return JsValue.Undefined;
+            if (!_datasetWrappers.TryGetValue(el, out var dsObj))
+            {
+                dsObj = new JsDatasetObject(el, Runtime.ObjectPrototype, () => NotifyAttributeMutation(el, "data-*", null));
+                _datasetWrappers[el] = dsObj;
+            }
+            return JsValue.FromObject(dsObj);
+        });
+
+        ElementPrototype.DefineAccessor("classList", (_, self, _) =>
+        {
+            if (self.AsObject?.NativeHost is not DomElement el) return JsValue.Undefined;
+            if (!_classListWrappers.TryGetValue(el, out var clObj))
+            {
+                clObj = CreateClassListObject(el);
+                _classListWrappers[el] = clObj;
+            }
+            return JsValue.FromObject(clObj);
+        });
 
         ElementPrototype.DefineMethod("getAttribute", (rt, self, args) =>
         {
@@ -3187,7 +3266,7 @@ public static class DomBindings
             return rt.CreateRejectedPromise(rt.CreateError("TypeError", "fetch requires a URL"));
         }
 
-        if (callbacks.FetchSync is null)
+        if (callbacks.FetchAsync is null && callbacks.FetchSync is null)
         {
             return rt.CreateRejectedPromise(rt.CreateError("TypeError", "fetch is not configured on this runtime"));
         }
@@ -3196,13 +3275,18 @@ public static class DomBindings
         var method = "GET";
         Dictionary<string, string>? headers = null;
         string? body = null;
+        JsAbortSignalState? signalState = null;
 
         if (args.Length > 1 && args[1].AsObject is { } init)
         {
             var signalVal = init.GetProperty("signal", rt);
-            if (signalVal.AsObject?.NativeHost is JsAbortSignalState sig && sig.Aborted)
+            if (signalVal.AsObject?.NativeHost is JsAbortSignalState sig)
             {
-                return rt.CreateRejectedPromise(sig.Reason.IsUndefined ? rt.CreateError("AbortError", "The operation was aborted.") : sig.Reason);
+                signalState = sig;
+                if (sig.Aborted)
+                {
+                    return rt.CreateRejectedPromise(sig.Reason.IsUndefined ? rt.CreateError("AbortError", "The operation was aborted.") : sig.Reason);
+                }
             }
 
             var m = init.GetProperty("method", rt);
@@ -3241,41 +3325,74 @@ public static class DomBindings
             }
         }
 
+        if (callbacks.FetchAsync is { } fetchAsync)
+        {
+            var promise = rt.CreatePromise(out var resolve, out var reject);
+            Task<JsFetchResponse> task;
+            try
+            {
+                task = fetchAsync(url, method, headers, body);
+            }
+            catch (Exception ex)
+            {
+                reject(rt.CreateError("TypeError", ex.Message));
+                return promise;
+            }
+            rt.EnqueueAsyncFetch(
+                task,
+                resp =>
+                {
+                    if (signalState is { Aborted: true })
+                    {
+                        reject(signalState.Reason.IsUndefined ? rt.CreateError("AbortError", "The operation was aborted.") : signalState.Reason);
+                        return;
+                    }
+                    resolve(BuildFetchResponseObject(rt, resp));
+                },
+                ex => reject(rt.CreateError("TypeError", ex.Message)));
+            return promise;
+        }
+
         try
         {
-            var resp = callbacks.FetchSync(url, method, headers, body);
-            var headersStorage = new JsHeadersStorage();
-            foreach (var (k, v) in resp.Headers) headersStorage.Entries[k.ToLowerInvariant()] = v;
-            var headersObj = new JsObject(rt.HeadersPrototype)
-            {
-                ClassName = "Headers",
-                NativeHost = headersStorage,
-            };
-
-            var respObj = new JsObject(rt.ObjectPrototype) { ClassName = "Response" };
-            respObj.DefineValue("ok", JsValue.FromBoolean(resp.Ok));
-            respObj.DefineValue("status", JsValue.FromNumber(resp.Status));
-            respObj.DefineValue("statusText", JsValue.FromString(resp.StatusText));
-            respObj.DefineValue("url", JsValue.FromString(resp.Url));
-            respObj.DefineValue("headers", JsValue.FromObject(headersObj));
-            respObj.DefineMethod("text", (r, _, _) => r.CreateResolvedPromise(JsValue.FromString(resp.Body)));
-            respObj.DefineMethod("json", (r, _, _) =>
-            {
-                try
-                {
-                    return r.CreateResolvedPromise(r.ParseJson(resp.Body));
-                }
-                catch (JsException ex)
-                {
-                    return r.CreateRejectedPromise(ex.ThrownValue);
-                }
-            });
-
-            return rt.CreateResolvedPromise(JsValue.FromObject(respObj));
+            var resp = callbacks.FetchSync!(url, method, headers, body);
+            return rt.CreateResolvedPromise(BuildFetchResponseObject(rt, resp));
         }
         catch (Exception ex)
         {
             return rt.CreateRejectedPromise(rt.CreateError("TypeError", ex.Message));
         }
+    }
+
+    private static JsValue BuildFetchResponseObject(JsRuntime rt, JsFetchResponse resp)
+    {
+        var headersStorage = new JsHeadersStorage();
+        foreach (var (k, v) in resp.Headers) headersStorage.Entries[k.ToLowerInvariant()] = v;
+        var headersObj = new JsObject(rt.HeadersPrototype)
+        {
+            ClassName = "Headers",
+            NativeHost = headersStorage,
+        };
+
+        var respObj = new JsObject(rt.ObjectPrototype) { ClassName = "Response" };
+        respObj.DefineValue("ok", JsValue.FromBoolean(resp.Ok));
+        respObj.DefineValue("status", JsValue.FromNumber(resp.Status));
+        respObj.DefineValue("statusText", JsValue.FromString(resp.StatusText));
+        respObj.DefineValue("url", JsValue.FromString(resp.Url));
+        respObj.DefineValue("headers", JsValue.FromObject(headersObj));
+        respObj.DefineMethod("text", (r, _, _) => r.CreateResolvedPromise(JsValue.FromString(resp.Body)));
+        respObj.DefineMethod("json", (r, _, _) =>
+        {
+            try
+            {
+                return r.CreateResolvedPromise(r.ParseJson(resp.Body));
+            }
+            catch (JsException ex)
+            {
+                return r.CreateRejectedPromise(ex.ThrownValue);
+            }
+        });
+
+        return JsValue.FromObject(respObj);
     }
 }

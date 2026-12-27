@@ -383,7 +383,21 @@ public static class CssParser
             }
 
             var rawProp = declText[..colon].Trim();
-            var prop = rawProp.StartsWith("--", StringComparison.Ordinal) ? rawProp : rawProp.ToLowerInvariant();
+            string prop;
+            if (rawProp.StartsWith("--", StringComparison.Ordinal))
+            {
+                prop = rawProp;
+            }
+            else
+            {
+                var needsLower = false;
+                for (var p = 0; p < rawProp.Length; p++)
+                {
+                    var c = rawProp[p];
+                    if (c >= 'A' && c <= 'Z') { needsLower = true; break; }
+                }
+                prop = needsLower ? rawProp.ToLowerInvariant() : rawProp;
+            }
             var value = declText[(colon + 1)..].Trim();
             if (value.Length == 0)
             {

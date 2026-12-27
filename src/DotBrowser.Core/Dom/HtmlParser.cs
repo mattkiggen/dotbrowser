@@ -640,10 +640,7 @@ public static class HtmlParser
         for (var i = 0; i < attrs.Count; i++)
         {
             var kv = attrs[i];
-            if (!el.Attributes.ContainsKey(kv.Key))
-            {
-                el.Attributes[kv.Key] = kv.Value;
-            }
+            el.SetAttributeParsed(kv.Key, kv.Value);
         }
     }
 
