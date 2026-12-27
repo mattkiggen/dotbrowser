@@ -299,7 +299,7 @@ public static class SoftwareRasterizer
             {
                 if (box.TextLines.Count == 0 && box.Children.Count == 0)
                 {
-                    var label = el.TextContent.Trim();
+                    var label = CollapseWhitespace(el.TextContent);
                     if (!string.IsNullOrEmpty(label))
                     {
                         var textW = FontRegistry.MeasureTextWidth(label, style.FontSize, style.IsBold, style.IsItalic, fontFamily: style.FontFamily);
@@ -422,6 +422,27 @@ public static class SoftwareRasterizer
         !string.IsNullOrEmpty(borderStyle) &&
         !string.Equals(borderStyle, "none", StringComparison.OrdinalIgnoreCase) &&
         !string.Equals(borderStyle, "hidden", StringComparison.OrdinalIgnoreCase);
+
+    private static string CollapseWhitespace(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return string.Empty;
+        var sb = new System.Text.StringBuilder(input.Length);
+        var inSpace = false;
+        for (var i = 0; i < input.Length; i++)
+        {
+            var c = input[i];
+            if (char.IsWhiteSpace(c))
+            {
+                if (!inSpace) { sb.Append(' '); inSpace = true; }
+            }
+            else
+            {
+                sb.Append(c);
+                inSpace = false;
+            }
+        }
+        return sb.ToString().Trim();
+    }
 
     private static RgbaColor ApplyOpacity(RgbaColor color, float opacity) =>
         opacity >= 0.999f

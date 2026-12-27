@@ -457,6 +457,8 @@ public sealed class DomElement : DomNode
     public DomTokenList ClassList { get; }
 
     public DomDocument? ContentDocument { get; set; }
+    public DomDocumentFragment? ShadowRoot { get; set; }
+    public List<string>? DynamicStyleRules { get; set; }
 
     public string Id
     {

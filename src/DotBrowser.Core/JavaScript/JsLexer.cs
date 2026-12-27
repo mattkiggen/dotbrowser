@@ -54,6 +54,8 @@ internal enum JsTokenKind
     Null,
     Async,
     Await,
+    Yield,
+    Import,
 
     // Punctuators & Operators
     LParen,           // (
@@ -126,7 +128,8 @@ internal readonly record struct JsToken(
     string? RegexFlags,
     int Line,
     int Column,
-    bool PrecededByNewline);
+    bool PrecededByNewline,
+    string? RawText = null);
 
 internal sealed class JsLexer
 {
@@ -205,10 +208,20 @@ internal sealed class JsLexer
             }
 
             // Single-line comment // or HTML comment <!--
-            if (ch == '/' && Peek(1) == '/')
+            if ((ch == '/' && Peek(1) == '/') ||
+                (ch == '<' && Peek(1) == '!' && Peek(2) == '-' && Peek(3) == '-'))
             {
-                Advance();
-                Advance();
+                while (_pos < _source.Length && Peek() != '\n' && Peek() != '\r')
+                {
+                    Advance();
+                }
+
+                continue;
+            }
+
+            // HTML close comment --> at start of line
+            if ((sawNewline || _pos == 0) && ch == '-' && Peek(1) == '-' && Peek(2) == '>')
+            {
                 while (_pos < _source.Length && Peek() != '\n' && Peek() != '\r')
                 {
                     Advance();
@@ -309,6 +322,19 @@ internal sealed class JsLexer
             return ReadNumber(startLine, startCol, sawNewline);
         }
 
+        // Private class identifier (#field)
+        if (ch == '#' && IsIdentStart(Peek(1)))
+        {
+            Advance();
+            var privSb = new StringBuilder();
+            privSb.Append('#');
+            while (_pos < _source.Length && IsIdentPart(Peek()))
+            {
+                privSb.Append(Advance());
+            }
+            return new JsToken(JsTokenKind.Identifier, privSb.ToString(), 0, null, startLine, startCol, sawNewline);
+        }
+
         // Identifier or keyword
         if (IsIdentStart(ch))
         {
@@ -328,6 +354,7 @@ internal sealed class JsLexer
     private JsToken ReadTemplatePart(bool isHead, int line, int col, bool sawNewline)
     {
         var sb = new StringBuilder();
+        var rawSb = new StringBuilder();
         while (_pos < _source.Length)
         {
             var ch = Peek();
@@ -335,7 +362,7 @@ internal sealed class JsLexer
             {
                 Advance();
                 var kind = isHead ? JsTokenKind.TemplateNoSub : JsTokenKind.TemplateTail;
-                return new JsToken(kind, sb.ToString(), 0, null, line, col, sawNewline);
+                return new JsToken(kind, sb.ToString(), 0, null, line, col, sawNewline, rawSb.ToString());
             }
 
             if (ch == '$' && Peek(1) == '{')
@@ -344,13 +371,26 @@ internal sealed class JsLexer
                 Advance();
                 _templateBraceDepths.Push(_braceDepth);
                 var kind = isHead ? JsTokenKind.TemplateHead : JsTokenKind.TemplateMiddle;
-                return new JsToken(kind, sb.ToString(), 0, null, line, col, sawNewline);
+                return new JsToken(kind, sb.ToString(), 0, null, line, col, sawNewline, rawSb.ToString());
             }
 
             if (ch == '\\')
             {
+                var escStart = _pos;
                 Advance();
+                if (_pos < _source.Length && (Peek() == '\n' || Peek() == '\r'))
+                {
+                    if (Advance() == '\r' && Peek() == '\n')
+                    {
+                        Advance();
+                    }
+
+                    rawSb.Append("\\\n");
+                    continue;
+                }
+
                 sb.Append(ReadEscapeChar());
+                rawSb.Append(_source, escStart, _pos - escStart);
                 continue;
             }
 
@@ -363,10 +403,13 @@ internal sealed class JsLexer
                 }
 
                 sb.Append('\n');
+                rawSb.Append('\n');
                 continue;
             }
 
-            sb.Append(Advance());
+            var c = Advance();
+            sb.Append(c);
+            rawSb.Append(c);
         }
 
         return new JsToken(
@@ -376,7 +419,8 @@ internal sealed class JsLexer
             null,
             line,
             col,
-            sawNewline);
+            sawNewline,
+            rawSb.ToString());
     }
 
     private JsToken ReadString(int line, int col, bool sawNewline)
@@ -509,7 +553,7 @@ internal sealed class JsLexer
             }
         }
 
-        if (Peek() == '.' && Peek(1) != '.')
+        if (Peek() == '.')
         {
             sb.Append(Advance());
             while (_pos < _source.Length && (char.IsAsciiDigit(Peek()) || Peek() == '_'))
@@ -638,6 +682,8 @@ internal sealed class JsLexer
             "null" => JsTokenKind.Null,
             "async" => JsTokenKind.Async,
             "await" => JsTokenKind.Await,
+            "yield" => JsTokenKind.Yield,
+            "import" => JsTokenKind.Import,
             _ => JsTokenKind.Identifier,
         };
 

@@ -34,15 +34,15 @@ internal sealed record JsBlockStmt(IReadOnlyList<JsStmt> Statements) : JsStmt;
 internal sealed record JsExprStmt(JsExpr Expression) : JsStmt;
 internal sealed record JsVarDeclarator(JsPattern Pattern, JsExpr? Init);
 internal sealed record JsVarDeclStmt(JsVarKind Kind, IReadOnlyList<JsVarDeclarator> Declarators) : JsStmt;
-internal sealed record JsFunctionDeclStmt(string Name, IReadOnlyList<JsParam> Params, IReadOnlyList<JsStmt> Body, bool IsAsync) : JsStmt;
-internal sealed record JsClassMember(string Key, JsExpr? ComputedKey, JsPropKind Kind, bool IsStatic, JsFunctionExpr? Method, JsExpr? FieldInit);
+internal sealed record JsFunctionDeclStmt(string Name, IReadOnlyList<JsParam> Params, IReadOnlyList<JsStmt> Body, bool IsAsync, bool IsGenerator = false) : JsStmt;
+internal sealed record JsClassMember(string Key, JsExpr? ComputedKey, JsPropKind Kind, bool IsStatic, JsFunctionExpr? Method, JsExpr? FieldInit, bool IsStaticBlock = false, IReadOnlyList<JsStmt>? StaticBlockBody = null);
 internal sealed record JsClassDeclStmt(string Name, JsExpr? SuperClass, IReadOnlyList<JsClassMember> Members) : JsStmt;
 internal sealed record JsIfStmt(JsExpr Test, JsStmt Consequent, JsStmt? Alternate) : JsStmt;
 internal sealed record JsWhileStmt(JsExpr Test, JsStmt Body) : JsStmt;
 internal sealed record JsDoWhileStmt(JsStmt Body, JsExpr Test) : JsStmt;
 internal sealed record JsForStmt(JsStmt? Init, JsExpr? Test, JsExpr? Update, JsStmt Body) : JsStmt;
 internal sealed record JsForInStmt(JsVarKind? VarKind, JsPattern Left, JsExpr? LeftExpr, JsExpr Right, JsStmt Body) : JsStmt;
-internal sealed record JsForOfStmt(JsVarKind? VarKind, JsPattern Left, JsExpr? LeftExpr, JsExpr Right, JsStmt Body) : JsStmt;
+internal sealed record JsForOfStmt(JsVarKind? VarKind, JsPattern Left, JsExpr? LeftExpr, JsExpr Right, JsStmt Body, bool IsAwait = false) : JsStmt;
 internal sealed record JsSwitchCase(JsExpr? Test, IReadOnlyList<JsStmt> Consequent);
 internal sealed record JsSwitchStmt(JsExpr Discriminant, IReadOnlyList<JsSwitchCase> Cases) : JsStmt;
 internal sealed record JsBreakStmt(string? Label) : JsStmt;
@@ -65,7 +65,7 @@ internal sealed record JsSpreadExpr(JsExpr Argument) : JsExpr;
 internal sealed record JsArrayExpr(IReadOnlyList<JsExpr?> Elements) : JsExpr;
 internal sealed record JsObjectProp(string? Key, JsExpr? ComputedKey, JsExpr Value, JsPropKind Kind, bool IsSpread);
 internal sealed record JsObjectExpr(IReadOnlyList<JsObjectProp> Properties) : JsExpr;
-internal sealed record JsFunctionExpr(string? Name, IReadOnlyList<JsParam> Params, IReadOnlyList<JsStmt> Body, bool IsArrow, bool IsAsync, JsExpr? ExpressionBody = null) : JsExpr;
+internal sealed record JsFunctionExpr(string? Name, IReadOnlyList<JsParam> Params, IReadOnlyList<JsStmt> Body, bool IsArrow, bool IsAsync, JsExpr? ExpressionBody = null, bool IsGenerator = false) : JsExpr;
 internal sealed record JsClassExpr(string? Name, JsExpr? SuperClass, IReadOnlyList<JsClassMember> Members) : JsExpr;
 internal sealed record JsUnaryExpr(string Op, JsExpr Argument, bool Prefix) : JsExpr;
 internal sealed record JsBinaryExpr(string Op, JsExpr Left, JsExpr Right) : JsExpr;
@@ -77,11 +77,15 @@ internal sealed record JsMemberExpr(JsExpr Object, JsExpr Property, bool Compute
 internal sealed record JsCallExpr(JsExpr Callee, IReadOnlyList<JsExpr> Arguments, bool Optional) : JsExpr;
 internal sealed record JsNewExpr(JsExpr Callee, IReadOnlyList<JsExpr> Arguments) : JsExpr;
 internal sealed record JsAwaitExpr(JsExpr Argument) : JsExpr;
+internal sealed record JsYieldExpr(JsExpr? Argument, bool Delegate = false) : JsExpr;
+internal sealed record JsDynamicImportExpr(JsExpr Specifier) : JsExpr;
+internal sealed record JsImportMetaExpr : JsExpr;
 
 internal sealed class JsParser
 {
     private readonly List<JsToken> _tokens;
     private int _pos;
+    private int _generatorDepth;
 
     public JsParser(string source)
     {
@@ -144,6 +148,7 @@ internal sealed class JsParser
         var err = new JsObject { ClassName = "SyntaxError" };
         err.DefineValue("name", JsValue.FromString("SyntaxError"));
         err.DefineValue("message", JsValue.FromString(message));
+        err.DefineValue("stack", JsValue.FromString($"SyntaxError: {message}\n    at <anonymous> (<script>:0:0)"), writable: true, enumerable: false, configurable: true);
         return new JsException(message, JsValue.FromObject(err));
     }
 
@@ -308,19 +313,23 @@ internal sealed class JsParser
 
                 string keyName;
                 JsExpr? computedKey = null;
+                var isValidShorthand = true;
                 if (Match(JsTokenKind.LBracket))
                 {
                     computedKey = ParseAssignmentExpr();
                     Expect(JsTokenKind.RBracket);
                     keyName = string.Empty;
+                    isValidShorthand = false;
                 }
                 else if (Check(JsTokenKind.String) || Check(JsTokenKind.Number))
                 {
                     keyName = Advance().Text;
+                    isValidShorthand = false;
                 }
                 else
                 {
-                    keyName = ExpectIdentifierName();
+                    isValidShorthand = IsIdentifierLike(Current.Kind);
+                    keyName = ExpectPropertyName();
                 }
 
                 JsPattern target;
@@ -334,6 +343,11 @@ internal sealed class JsParser
                 }
                 else
                 {
+                    if (!isValidShorthand)
+                    {
+                        throw SyntaxError($"Expected ':' after property name '{keyName}' at {Current.Line}:{Current.Column}");
+                    }
+
                     target = new JsIdentPattern(keyName);
                     if (Match(JsTokenKind.Assign))
                     {
@@ -358,11 +372,20 @@ internal sealed class JsParser
     private JsFunctionDeclStmt ParseFunctionDecl(bool isAsync)
     {
         Expect(JsTokenKind.Function);
-        Match(JsTokenKind.Star); // tolerate generator syntax
+        var isGenerator = Match(JsTokenKind.Star);
         var name = ExpectIdentifierName();
         var parameters = ParseParameterList();
-        var body = ParseBlock();
-        return new JsFunctionDeclStmt(name, parameters, body, isAsync);
+        if (isGenerator) _generatorDepth++;
+        List<JsStmt> body;
+        try
+        {
+            body = ParseBlock();
+        }
+        finally
+        {
+            if (isGenerator) _generatorDepth--;
+        }
+        return new JsFunctionDeclStmt(name, parameters, body, isAsync, isGenerator);
     }
 
     private List<JsParam> ParseParameterList()
@@ -446,6 +469,12 @@ internal sealed class JsParser
             {
                 Advance();
                 isStatic = true;
+                if (Check(JsTokenKind.LBrace))
+                {
+                    var staticBody = ParseBlock();
+                    members.Add(new JsClassMember(string.Empty, null, JsPropKind.Method, IsStatic: true, null, null, IsStaticBlock: true, StaticBlockBody: staticBody));
+                    continue;
+                }
             }
 
             var isAsync = false;
@@ -462,7 +491,7 @@ internal sealed class JsParser
                 kind = Advance().Text == "get" ? JsPropKind.Get : JsPropKind.Set;
             }
 
-            Match(JsTokenKind.Star);
+            var isGenerator = Match(JsTokenKind.Star);
 
             string keyName;
             JsExpr? computedKey = null;
@@ -484,8 +513,17 @@ internal sealed class JsParser
             if (Check(JsTokenKind.LParen))
             {
                 var parameters = ParseParameterList();
-                var body = ParseBlock();
-                var fn = new JsFunctionExpr(keyName, parameters, body, IsArrow: false, IsAsync: isAsync);
+                if (isGenerator) _generatorDepth++;
+                List<JsStmt> body;
+                try
+                {
+                    body = ParseBlock();
+                }
+                finally
+                {
+                    if (isGenerator) _generatorDepth--;
+                }
+                var fn = new JsFunctionExpr(keyName, parameters, body, IsArrow: false, IsAsync: isAsync, IsGenerator: isGenerator);
                 members.Add(new JsClassMember(keyName, computedKey, kind, isStatic, fn, null));
             }
             else
@@ -546,9 +584,11 @@ internal sealed class JsParser
     private JsStmt ParseForStmt()
     {
         Expect(JsTokenKind.For);
+        var isForAwait = false;
         if (Current.Kind == JsTokenKind.Await)
         {
             Advance();
+            isForAwait = true;
         }
 
         Expect(JsTokenKind.LParen);
@@ -581,7 +621,7 @@ internal sealed class JsParser
                     var right = ParseAssignmentExpr();
                     Expect(JsTokenKind.RParen);
                     var body = ParseStatement();
-                    return new JsForOfStmt(varKind, firstPat, null, right, body);
+                    return new JsForOfStmt(varKind, firstPat, null, right, body, isForAwait);
                 }
 
                 var decls = new List<JsVarDeclarator>();
@@ -622,7 +662,7 @@ internal sealed class JsParser
                     var right = ParseAssignmentExpr();
                     Expect(JsTokenKind.RParen);
                     var body = ParseStatement();
-                    return new JsForOfStmt(null, ExprToPattern(expr), expr, right, body);
+                    return new JsForOfStmt(null, ExprToPattern(expr), expr, right, body, isForAwait);
                 }
 
                 init = new JsExprStmt(expr);
@@ -782,6 +822,20 @@ internal sealed class JsParser
 
     private JsExpr ParseAssignmentExpr(bool allowIn = true)
     {
+        if (_generatorDepth > 0 && Check(JsTokenKind.Yield))
+        {
+            Advance();
+            var isDelegate = !Current.PrecededByNewline && Match(JsTokenKind.Star);
+            JsExpr? arg = null;
+            if (isDelegate ||
+                (!Current.PrecededByNewline &&
+                 Current.Kind is not (JsTokenKind.Semicolon or JsTokenKind.RParen or JsTokenKind.RBrace or JsTokenKind.RBracket or JsTokenKind.Comma or JsTokenKind.Colon or JsTokenKind.Eof)))
+            {
+                arg = ParseAssignmentExpr(allowIn);
+            }
+            return new JsYieldExpr(arg, isDelegate);
+        }
+
         // Check for arrow function
         if (TryParseArrowFunction(out var arrow))
         {
@@ -1147,15 +1201,17 @@ internal sealed class JsParser
 
     private JsExpr ParseMemberAndCallChain(JsExpr expr, bool allowCall)
     {
+        var inOptionalChain = false;
         while (true)
         {
             if (Match(JsTokenKind.Dot))
             {
                 var propName = ExpectPropertyName();
-                expr = new JsMemberExpr(expr, new JsLiteralExpr(JsValue.FromString(propName)), Computed: false, Optional: false);
+                expr = new JsMemberExpr(expr, new JsLiteralExpr(JsValue.FromString(propName)), Computed: false, Optional: inOptionalChain);
             }
             else if (Match(JsTokenKind.OptionalChain))
             {
+                inOptionalChain = true;
                 if (Check(JsTokenKind.LBracket))
                 {
                     Advance();
@@ -1178,12 +1234,19 @@ internal sealed class JsParser
             {
                 var prop = ParseExpression();
                 Expect(JsTokenKind.RBracket);
-                expr = new JsMemberExpr(expr, prop, Computed: true, Optional: false);
+                expr = new JsMemberExpr(expr, prop, Computed: true, Optional: inOptionalChain);
             }
             else if (allowCall && Check(JsTokenKind.LParen))
             {
                 var args = ParseArgumentList();
-                expr = new JsCallExpr(expr, args, Optional: false);
+                // For obj?.a.b(), mem.Optional already short-circuits when obj is nullish while
+                // preserving TypeError if obj.a exists but .b is not callable. For non-member
+                // callees like fn?.()(), propagate optionality so nullish short-circuits the call.
+                expr = new JsCallExpr(expr, args, Optional: inOptionalChain && expr is not JsMemberExpr);
+            }
+            else if (Check(JsTokenKind.TemplateNoSub) || Check(JsTokenKind.TemplateHead))
+            {
+                expr = ParseTaggedTemplate(expr);
             }
             else
             {
@@ -1192,6 +1255,49 @@ internal sealed class JsParser
         }
 
         return expr;
+    }
+
+    private JsCallExpr ParseTaggedTemplate(JsExpr tag)
+    {
+        List<string> cooked;
+        List<string> raw;
+        List<JsExpr> exprs;
+        if (Check(JsTokenKind.TemplateNoSub))
+        {
+            var tok = Advance();
+            cooked = [tok.Text];
+            raw = [tok.RawText ?? tok.Text];
+            exprs = [];
+        }
+        else
+        {
+            ParseTemplateParts(out cooked, out raw, out exprs);
+        }
+
+        var cookedItems = new List<JsExpr?>(cooked.Count);
+        var rawItems = new List<JsExpr?>(raw.Count);
+        for (var i = 0; i < cooked.Count; i++)
+        {
+            cookedItems.Add(new JsLiteralExpr(JsValue.FromString(cooked[i])));
+            rawItems.Add(new JsLiteralExpr(JsValue.FromString(raw[i])));
+        }
+
+        var cookedArr = new JsArrayExpr(cookedItems);
+        var rawObj = new JsObjectExpr([
+            new JsObjectProp("raw", null, new JsArrayExpr(rawItems), JsPropKind.Init, IsSpread: false),
+        ]);
+        var stringsArg = new JsCallExpr(
+            new JsMemberExpr(new JsIdentExpr("Object"), new JsLiteralExpr(JsValue.FromString("assign")), Computed: false, Optional: false),
+            [cookedArr, rawObj],
+            Optional: false);
+
+        var callArgs = new List<JsExpr>(1 + exprs.Count) { stringsArg };
+        for (var i = 0; i < exprs.Count; i++)
+        {
+            callArgs.Add(exprs[i]);
+        }
+
+        return new JsCallExpr(tag, callArgs, Optional: false);
     }
 
     private List<JsExpr> ParseArgumentList()
@@ -1265,6 +1371,17 @@ internal sealed class JsParser
             case JsTokenKind.Async when Peek().Kind == JsTokenKind.Function && !Peek().PrecededByNewline:
                 Advance();
                 return ParseFunctionExpr(isAsync: true);
+            case JsTokenKind.Import when Peek().Kind == JsTokenKind.Dot && Peek(1).Kind == JsTokenKind.Identifier && Peek(1).Text == "meta":
+                Advance(); Advance(); Advance();
+                return new JsImportMetaExpr();
+            case JsTokenKind.Import when Peek().Kind == JsTokenKind.LParen:
+            {
+                Advance();
+                Advance();
+                var spec = ParseAssignmentExpr();
+                Expect(JsTokenKind.RParen);
+                return new JsDynamicImportExpr(spec);
+            }
             case JsTokenKind.Class:
                 return ParseClassExpr();
             default:
@@ -1279,20 +1396,33 @@ internal sealed class JsParser
 
     private JsTemplateExpr ParseTemplateLiteral()
     {
-        var quasis = new List<string>();
-        var exprs = new List<JsExpr>();
+        ParseTemplateParts(out var quasis, out _, out var exprs);
+        return new JsTemplateExpr(quasis, exprs);
+    }
 
-        quasis.Add(Advance().Text); // TemplateHead
+    private void ParseTemplateParts(out List<string> cooked, out List<string> raw, out List<JsExpr> exprs)
+    {
+        cooked = [];
+        raw = [];
+        exprs = [];
+
+        var head = Advance(); // TemplateHead
+        cooked.Add(head.Text);
+        raw.Add(head.RawText ?? head.Text);
         while (true)
         {
             exprs.Add(ParseExpression());
             if (Check(JsTokenKind.TemplateMiddle))
             {
-                quasis.Add(Advance().Text);
+                var mid = Advance();
+                cooked.Add(mid.Text);
+                raw.Add(mid.RawText ?? mid.Text);
             }
             else if (Check(JsTokenKind.TemplateTail))
             {
-                quasis.Add(Advance().Text);
+                var tail = Advance();
+                cooked.Add(tail.Text);
+                raw.Add(tail.RawText ?? tail.Text);
                 break;
             }
             else
@@ -1300,8 +1430,6 @@ internal sealed class JsParser
                 throw SyntaxError($"Unterminated template literal at {Current.Line}:{Current.Column}");
             }
         }
-
-        return new JsTemplateExpr(quasis, exprs);
     }
 
     private JsArrayExpr ParseArrayLiteral()
@@ -1367,6 +1495,8 @@ internal sealed class JsParser
                 propKind = Advance().Text == "get" ? JsPropKind.Get : JsPropKind.Set;
             }
 
+            var isGenerator = Match(JsTokenKind.Star);
+
             string? keyName = null;
             JsExpr? computedKey = null;
             var wasIdent = false;
@@ -1393,9 +1523,18 @@ internal sealed class JsParser
             if (Check(JsTokenKind.LParen))
             {
                 var parameters = ParseParameterList();
-                var body = ParseBlock();
+                if (isGenerator) _generatorDepth++;
+                List<JsStmt> body;
+                try
+                {
+                    body = ParseBlock();
+                }
+                finally
+                {
+                    if (isGenerator) _generatorDepth--;
+                }
                 var methodKind = propKind == JsPropKind.Init ? JsPropKind.Method : propKind;
-                var fn = new JsFunctionExpr(keyName, parameters, body, IsArrow: false, IsAsync: isAsync);
+                var fn = new JsFunctionExpr(keyName, parameters, body, IsArrow: false, IsAsync: isAsync, IsGenerator: isGenerator);
                 props.Add(new JsObjectProp(keyName, computedKey, fn, methodKind, IsSpread: false));
             }
             else if (Match(JsTokenKind.Colon))
@@ -1432,7 +1571,7 @@ internal sealed class JsParser
     private JsFunctionExpr ParseFunctionExpr(bool isAsync)
     {
         Expect(JsTokenKind.Function);
-        Match(JsTokenKind.Star);
+        var isGenerator = Match(JsTokenKind.Star);
         string? name = null;
         if (IsIdentifierLike(Current.Kind))
         {
@@ -1440,8 +1579,17 @@ internal sealed class JsParser
         }
 
         var parameters = ParseParameterList();
-        var body = ParseBlock();
-        return new JsFunctionExpr(name, parameters, body, IsArrow: false, IsAsync: isAsync);
+        if (isGenerator) _generatorDepth++;
+        List<JsStmt> body;
+        try
+        {
+            body = ParseBlock();
+        }
+        finally
+        {
+            if (isGenerator) _generatorDepth--;
+        }
+        return new JsFunctionExpr(name, parameters, body, IsArrow: false, IsAsync: isAsync, IsGenerator: isGenerator);
     }
 
     private static JsPattern ExprToPattern(JsExpr expr) => expr switch
@@ -1490,7 +1638,7 @@ internal sealed class JsParser
     }
 
     private static bool IsIdentifierLike(JsTokenKind kind) =>
-        kind is JsTokenKind.Identifier or JsTokenKind.Of or JsTokenKind.Async or JsTokenKind.Get or JsTokenKind.Set or JsTokenKind.Static;
+        kind is JsTokenKind.Identifier or JsTokenKind.Of or JsTokenKind.Async or JsTokenKind.Get or JsTokenKind.Set or JsTokenKind.Static or JsTokenKind.Yield;
 
     private string ExpectIdentifierName()
     {
@@ -1506,7 +1654,7 @@ internal sealed class JsParser
     {
         var tok = Current;
         if (tok.Kind is JsTokenKind.Identifier or JsTokenKind.String or JsTokenKind.Number ||
-            (tok.Kind >= JsTokenKind.Var && tok.Kind <= JsTokenKind.Await))
+            (tok.Kind >= JsTokenKind.Var && tok.Kind <= JsTokenKind.Import))
         {
             return Advance().Text;
         }

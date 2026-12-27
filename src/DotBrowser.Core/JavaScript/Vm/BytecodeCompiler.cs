@@ -141,7 +141,7 @@ internal static class BytecodeCompiler
             return binding;
         }
 
-        public Binding? Resolve(string name)
+        public Binding? Resolve(string name, bool createCalleeSelf = false)
         {
             var cur = this;
             while (cur is not null)
@@ -149,6 +149,29 @@ internal static class BytecodeCompiler
                 if (cur.Bindings.TryGetValue(name, out var b))
                 {
                     return b;
+                }
+
+                if (cur.IsFunctionRoot)
+                {
+                    if (name == "arguments" && !cur.Owner.IsArrow && !cur.Owner.IsScript)
+                    {
+                        return null;
+                    }
+
+                    if (cur.Owner.IsNamedFuncExpr && cur.Owner.Name == name)
+                    {
+                        if (cur.Owner.CalleeSelfBinding is null && createCalleeSelf)
+                        {
+                            var slot = cur.Owner.AddLocal(cur.Owner.Name, isConst: true);
+                            cur.Owner.CalleeSelfBinding = new Binding(cur.Owner.Name, BindingKind.CalleeSelf, JsVarKind.Const, cur.Owner, slot);
+                            cur.Owner.NeedsCalleeSelf = true;
+                        }
+
+                        if (cur.Owner.CalleeSelfBinding is { } selfB)
+                        {
+                            return selfB;
+                        }
+                    }
                 }
 
                 cur = cur.Parent;
@@ -165,6 +188,7 @@ internal static class BytecodeCompiler
         public bool IsScript { get; }
         public bool IsArrow { get; }
         public bool IsAsync { get; }
+        public bool IsGenerator { get; }
         public IReadOnlyList<JsParam> Parameters { get; }
         public IReadOnlyList<JsStmt> Body { get; }
         public JsExpr? ExpressionBody { get; }
@@ -198,13 +222,15 @@ internal static class BytecodeCompiler
             JsExpr? expressionBody,
             List<JsClassMember>? instanceFields,
             bool hasSuperClass,
-            bool isNamedFuncExpr = false)
+            bool isNamedFuncExpr = false,
+            bool isGenerator = false)
         {
             Parent = parent;
             Name = name;
             IsScript = isScript;
             IsArrow = isArrow;
             IsAsync = isAsync;
+            IsGenerator = isGenerator;
             Parameters = parameters;
             Body = body;
             ExpressionBody = expressionBody;
@@ -725,7 +751,8 @@ internal static class BytecodeCompiler
                 expressionBody: null,
                 instanceFields: null,
                 hasSuperClass: false,
-                isNamedFuncExpr: false);
+                isNamedFuncExpr: false,
+                isGenerator: fd.IsGenerator);
             parentFn.ChildFunctions[fd] = child;
             AnalyzeFunction(child);
         }
@@ -741,7 +768,8 @@ internal static class BytecodeCompiler
             JsExpr? expressionBody,
             List<JsClassMember>? instanceFields,
             bool hasSuperClass,
-            bool isNamedFuncExpr)
+            bool isNamedFuncExpr,
+            bool isGenerator = false)
         {
             // Note: do NOT pass isNamedFuncExpr to ctor so fixed param slots are always 0..ParamCount-1!
             // We create CalleeSelf binding lazily after fixed params if needed.
@@ -757,7 +785,8 @@ internal static class BytecodeCompiler
                 expressionBody: expressionBody,
                 instanceFields: instanceFields,
                 hasSuperClass: hasSuperClass,
-                isNamedFuncExpr: isNamedFuncExpr);
+                isNamedFuncExpr: isNamedFuncExpr,
+                isGenerator: isGenerator);
             return child;
         }
 
@@ -1021,9 +1050,17 @@ internal static class BytecodeCompiler
                     : [];
             }
 
+            var memberScope = scope;
+            if (!string.IsNullOrEmpty(name))
+            {
+                memberScope = new LexicalScope(fn, scope);
+                memberScope.DeclareLocal(name, JsVarKind.Const);
+                fn.NodeScopes[astNode] = memberScope;
+            }
+
             var ctorFn = CreateChildFunction(
                 fn,
-                scope,
+                memberScope,
                 name,
                 isArrow: false,
                 isAsync: false,
@@ -1048,11 +1085,28 @@ internal static class BytecodeCompiler
                     AnalyzeExpr(fn, scope, m.ComputedKey);
                 }
 
-                if (m.Method is not null)
+                if (m.IsStaticBlock && m.StaticBlockBody is not null)
+                {
+                    var sbFn = CreateChildFunction(
+                        fn,
+                        memberScope,
+                        string.Empty,
+                        isArrow: false,
+                        isAsync: false,
+                        parameters: [],
+                        body: m.StaticBlockBody,
+                        expressionBody: null,
+                        instanceFields: null,
+                        hasSuperClass: superClass is not null,
+                        isNamedFuncExpr: false);
+                    fn.ChildFunctions[m] = sbFn;
+                    AnalyzeFunction(sbFn);
+                }
+                else if (m.Method is not null)
                 {
                     var methodFn = CreateChildFunction(
                         fn,
-                        scope,
+                        memberScope,
                         m.Key,
                         isArrow: false,
                         isAsync: m.Method.IsAsync,
@@ -1061,13 +1115,14 @@ internal static class BytecodeCompiler
                         expressionBody: null,
                         instanceFields: null,
                         hasSuperClass: superClass is not null,
-                        isNamedFuncExpr: false);
+                        isNamedFuncExpr: false,
+                        isGenerator: m.Method.IsGenerator);
                     fn.ChildFunctions[m] = methodFn;
                     AnalyzeFunction(methodFn);
                 }
                 else if (m.IsStatic && m.FieldInit is not null)
                 {
-                    AnalyzeExpr(fn, scope, m.FieldInit);
+                    AnalyzeExpr(fn, memberScope, m.FieldInit);
                 }
             }
         }
@@ -1162,7 +1217,8 @@ internal static class BytecodeCompiler
                         expressionBody: fe.ExpressionBody,
                         instanceFields: null,
                         hasSuperClass: false,
-                        isNamedFuncExpr: !fe.IsArrow && !string.IsNullOrEmpty(fe.Name));
+                        isNamedFuncExpr: !fe.IsArrow && !string.IsNullOrEmpty(fe.Name),
+                        isGenerator: fe.IsGenerator);
                     fn.ChildFunctions[fe] = child;
                     AnalyzeFunction(child);
                     break;
@@ -1229,12 +1285,23 @@ internal static class BytecodeCompiler
                 case JsAwaitExpr aw:
                     AnalyzeExpr(fn, scope, aw.Argument);
                     break;
+                case JsYieldExpr y:
+                    if (y.Argument is not null)
+                    {
+                        AnalyzeExpr(fn, scope, y.Argument);
+                    }
+                    break;
+                case JsDynamicImportExpr di:
+                    AnalyzeExpr(fn, scope, di.Specifier);
+                    break;
+                case JsImportMetaExpr:
+                    break;
             }
         }
 
         private void ResolveReference(FunctionScope currentFn, LexicalScope scope, string name)
         {
-            var binding = scope.Resolve(name);
+            var binding = scope.Resolve(name, createCalleeSelf: true);
             if (binding is null)
             {
                 // Special case: implicit 'arguments' in non-arrow function (or arrow inheriting from enclosing non-arrow)
@@ -1262,31 +1329,6 @@ internal static class BytecodeCompiler
                     }
 
                     return;
-                }
-
-                // Special case: named function expression self-reference (e.g. const f = function fact(n) { return fact(n-1); })
-                var checkFn = currentFn;
-                while (checkFn is not null)
-                {
-                    if (checkFn.IsNamedFuncExpr && checkFn.Name == name)
-                    {
-                        // Check if it's actually a named function expression (not already declared in parent scope as a function decl)
-                        if (checkFn.CalleeSelfBinding is null)
-                        {
-                            var slot = checkFn.AddLocal(checkFn.Name, isConst: true);
-                            checkFn.CalleeSelfBinding = new Binding(checkFn.Name, BindingKind.CalleeSelf, JsVarKind.Const, checkFn, slot);
-                            checkFn.NeedsCalleeSelf = true;
-                        }
-
-                        if (!ReferenceEquals(checkFn, currentFn))
-                        {
-                            currentFn.EnsureUpvalue(checkFn.CalleeSelfBinding);
-                        }
-
-                        return;
-                    }
-
-                    checkFn = checkFn.Parent;
                 }
 
                 return;
@@ -1409,6 +1451,7 @@ internal static class BytecodeCompiler
                 HasLocalCells = hasCells,
                 HasRestParam = _fn.HasRestParam,
                 IsAsync = _fn.IsAsync,
+                IsGenerator = _fn.IsGenerator,
                 IsArrow = _fn.IsArrow,
                 IsScript = _fn.IsScript,
                 Name = _fn.Name,
@@ -1959,6 +2002,10 @@ internal static class BytecodeCompiler
                     var iterSlot = AllocateTempLocal();
 
                     EmitExpr(fof.Right, scope);
+                    if (fof.IsAwait)
+                    {
+                        Emit(JsOpCode.Await);
+                    }
                     Emit(JsOpCode.GetIterator);
                     Emit(JsOpCode.StoreLocalPop, iterSlot);
 
@@ -1969,6 +2016,10 @@ internal static class BytecodeCompiler
 
                     MarkLabel(loopLabel);
                     EmitIteratorNext(iterSlot, breakLabel);
+                    if (fof.IsAwait)
+                    {
+                        Emit(JsOpCode.Await);
+                    }
                     if (fof.VarKind.HasValue)
                     {
                         EmitBindPattern(fof.Left, forScope, fof.VarKind.Value, isAssignment: false);
@@ -2627,6 +2678,27 @@ internal static class BytecodeCompiler
                 case JsAwaitExpr aw:
                     EmitExpr(aw.Argument, scope);
                     Emit(JsOpCode.Await);
+                    break;
+
+                case JsYieldExpr y:
+                    if (y.Argument is not null)
+                    {
+                        EmitExpr(y.Argument, scope);
+                    }
+                    else
+                    {
+                        Emit(JsOpCode.LoadUndefined);
+                    }
+                    Emit(JsOpCode.Yield, y.Delegate ? 1 : 0);
+                    break;
+
+                case JsDynamicImportExpr di:
+                    EmitExpr(di.Specifier, scope);
+                    Emit(JsOpCode.DynamicImport);
+                    break;
+
+                case JsImportMetaExpr:
+                    Emit(JsOpCode.ImportMeta);
                     break;
 
                 default:
@@ -3398,6 +3470,26 @@ internal static class BytecodeCompiler
             var ctorIdx = CompileChildFunction(_fn.ChildFunctions[astNode]);
             Emit(JsOpCode.CreateClass, hasSuper ? 1 : 0, ctorIdx); // stack: [ctorFn]
 
+            var memberScope = scope;
+            if (_fn.NodeScopes.TryGetValue(astNode, out var classScope))
+            {
+                memberScope = classScope;
+                foreach (var b in classScope.Bindings.Values)
+                {
+                    Emit(JsOpCode.Dup);
+                    if (b.IsCaptured)
+                    {
+                        Emit(JsOpCode.InitLocalCell, b.LocalSlot, 1);
+                    }
+                    else
+                    {
+                        Emit(JsOpCode.InitLocal, b.LocalSlot);
+                    }
+
+                    break;
+                }
+            }
+
             // Instance methods / getters / setters on ctorFn.prototype
             var hasProtoMembers = false;
             foreach (var m in members)
@@ -3453,7 +3545,15 @@ internal static class BytecodeCompiler
                     continue;
                 }
 
-                if (m.Method is not null)
+                if (m.IsStaticBlock && m.StaticBlockBody is not null)
+                {
+                    Emit(JsOpCode.Dup); // [ctorFn, ctorFn]
+                    var sbIdx = CompileChildFunction(_fn.ChildFunctions[m]);
+                    Emit(JsOpCode.CreateClosure, sbIdx); // [ctorFn, ctorFn, sbFn]
+                    Emit(JsOpCode.CallWithThis, 0); // [ctorFn, res]
+                    Emit(JsOpCode.Pop); // [ctorFn]
+                }
+                else if (m.Method is not null)
                 {
                     Emit(JsOpCode.Dup); // [ctorFn, ctorFn]
                     int nameIdx;
@@ -3493,7 +3593,7 @@ internal static class BytecodeCompiler
 
                     if (m.FieldInit is not null)
                     {
-                        EmitExpr(m.FieldInit, scope);
+                        EmitExpr(m.FieldInit, memberScope);
                     }
                     else
                     {
@@ -3846,7 +3946,7 @@ internal static class BytecodeCompiler
 
         private ResolvedVar ResolveVar(LexicalScope scope, string name)
         {
-            var binding = scope.Resolve(name);
+            var binding = scope.Resolve(name, createCalleeSelf: false);
             if (binding is not null)
             {
                 if (binding.Kind is BindingKind.GlobalVar or BindingKind.GlobalLet)
@@ -3880,23 +3980,6 @@ internal static class BytecodeCompiler
                 {
                     return new ResolvedVar(ResolvedKind.Upvalue, FindUpvalueIndex(encArg), true, false);
                 }
-            }
-
-            // Check named function expression self-binding (local or upvalue)
-            var checkFn = _fn;
-            while (checkFn is not null)
-            {
-                if (checkFn.CalleeSelfBinding is { } selfB && selfB.Name == name)
-                {
-                    if (ReferenceEquals(checkFn, _fn))
-                    {
-                        return new ResolvedVar(ResolvedKind.Local, selfB.LocalSlot, selfB.IsCaptured, true);
-                    }
-
-                    return new ResolvedVar(ResolvedKind.Upvalue, FindUpvalueIndex(selfB), true, true);
-                }
-
-                checkFn = checkFn.Parent;
             }
 
             return new ResolvedVar(ResolvedKind.Global, AddGlobalCache(name), false, false);

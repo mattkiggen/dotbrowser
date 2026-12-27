@@ -248,6 +248,12 @@ internal enum JsOpCode : byte
     IteratorRest,
     /// <summary>Pop value, push runtime.UnwrapPromise(val).</summary>
     Await,
+    /// <summary>Pop value and suspend current generator frame (A = 1 for yield* delegation).</summary>
+    Yield,
+    /// <summary>Pop specifier and push a Promise for dynamic import().</summary>
+    DynamicImport,
+    /// <summary>Push import.meta object ({ url }).</summary>
+    ImportMeta,
     /// <summary>Push exception handler chunk.ExceptionHandlers[A] onto VM try stack.</summary>
     PushTry,
     /// <summary>
@@ -312,6 +318,7 @@ internal sealed class JsBytecodeChunk
     public bool HasLocalCells { get; init; }
     public bool HasRestParam { get; init; }
     public bool IsAsync { get; init; }
+    public bool IsGenerator { get; init; }
     public bool IsArrow { get; init; }
     public bool IsScript { get; init; }
     public string Name { get; init; } = string.Empty;

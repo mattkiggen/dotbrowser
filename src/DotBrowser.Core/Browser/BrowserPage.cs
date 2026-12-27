@@ -23,7 +23,15 @@ public sealed class BrowserPage
     private readonly List<NetworkLogEntry> _networkLogs = [];
     private readonly List<string> _initScripts = [];
     private readonly List<CssStylesheet> _stylesheets = [];
+    private readonly Dictionary<DomElement, CssStylesheet> _linkStylesheets = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<DomElement, (string Source, CssStylesheet Sheet)> _styleSheetCache = new(ReferenceEqualityComparer.Instance);
+    private bool _stylesDirty = true;
     private readonly Dictionary<DomElement, RasterImage> _images = [];
+    private readonly HashSet<DomElement> _executedScripts = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<DomElement> _loadedLinks = new(ReferenceEqualityComparer.Instance);
+    private readonly Queue<DomElement> _pendingScripts = new();
+    private readonly Queue<DomElement> _pendingLinks = new();
+    private DomElement? _currentScript;
 
     private JsRuntime? _jsRuntime;
     private JsHostCallbacks? _jsCallbacks;
@@ -55,7 +63,17 @@ public sealed class BrowserPage
 
     public IReadOnlyList<JsConsoleEntry> ConsoleLogs => _consoleLogs;
     public IReadOnlyList<NetworkLogEntry> NetworkLogs => _networkLogs;
-    public IReadOnlyList<CssStylesheet> Stylesheets => _stylesheets;
+    public IReadOnlyList<CssStylesheet> Stylesheets
+    {
+        get
+        {
+            if (_stylesDirty)
+            {
+                RebuildActiveStylesheets();
+            }
+            return _stylesheets;
+        }
+    }
     public IReadOnlyDictionary<DomElement, RasterImage> Images => _images;
     public bool CanGoBack => _historyIndex > 0;
     public bool CanGoForward => _historyIndex >= 0 && _historyIndex < _history.Count - 1;
@@ -582,7 +600,15 @@ public sealed class BrowserPage
     {
         Document = HtmlParser.Parse(html, baseUrl, Context.Options.MaxDomNodes);
         _stylesheets.Clear();
+        _linkStylesheets.Clear();
+        _styleSheetCache.Clear();
+        _stylesDirty = true;
         _images.Clear();
+        _executedScripts.Clear();
+        _loadedLinks.Clear();
+        _pendingScripts.Clear();
+        _pendingLinks.Clear();
+        _currentScript = null;
         _consoleLogs.Clear();
         _lastSnapshot = null;
         _pendingNavigationUrl = null;
@@ -607,6 +633,8 @@ public sealed class BrowserPage
                 DispatchEventIfEnabled(Document, "DOMContentLoaded", bubbles: true, cancelable: false);
                 DispatchEventIfEnabled(Document, "load", bubbles: false, cancelable: false);
                 DrainJsAndInvalidate();
+
+                await ProcessPendingDynamicResourcesAsync(loadExternalResources, cancellationToken).ConfigureAwait(false);
             }
 
             await ProcessPendingNavigationAsync(redirectDepth, cancellationToken).ConfigureAwait(false);
@@ -622,56 +650,47 @@ public sealed class BrowserPage
 
     private async Task LoadStylesheetsAsync(bool loadExternalResources, CancellationToken cancellationToken)
     {
-        var styleEls = CssSelector.QuerySelectorAll(Document, "style");
-        foreach (var styleEl in styleEls)
+        if (loadExternalResources && !Context.Network.IsResourceTypeBlocked("stylesheet"))
         {
-            var cssText = styleEl.TextContent;
-            if (!string.IsNullOrWhiteSpace(cssText))
+            var linkEls = CssSelector.QuerySelectorAll(Document, "link[rel][href]");
+            foreach (var linkEl in linkEls)
             {
-                _stylesheets.Add(CssParser.ParseStylesheet(cssText));
-            }
-        }
-
-        if (!loadExternalResources || Context.Network.IsResourceTypeBlocked("stylesheet"))
-        {
-            return;
-        }
-
-        var linkEls = CssSelector.QuerySelectorAll(Document, "link[rel][href]");
-        foreach (var linkEl in linkEls)
-        {
-            var rel = linkEl.GetAttribute("rel") ?? string.Empty;
-            if (!rel.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                    .Any(r => r.Equals("stylesheet", StringComparison.OrdinalIgnoreCase)))
-            {
-                continue;
-            }
-
-            var href = linkEl.GetAttribute("href");
-            if (string.IsNullOrWhiteSpace(href))
-            {
-                continue;
-            }
-
-            var resolved = BrowserNetworkClient.ResolveUrl(Url, href);
-            try
-            {
-                var cssResp = await FetchTrackedAsync(resolved, "GET", resourceType: "stylesheet", cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-                if (cssResp.IsSuccessStatusCode)
+                var rel = linkEl.GetAttribute("rel") ?? string.Empty;
+                if (!rel.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                        .Any(r => r.Equals("stylesheet", StringComparison.OrdinalIgnoreCase)))
                 {
-                    var cssText = cssResp.GetBodyAsString();
-                    if (!string.IsNullOrWhiteSpace(cssText))
+                    continue;
+                }
+
+                var href = linkEl.GetAttribute("href");
+                if (string.IsNullOrWhiteSpace(href))
+                {
+                    continue;
+                }
+
+                var resolved = BrowserNetworkClient.ResolveUrl(Url, href);
+                try
+                {
+                    var cssResp = await FetchTrackedAsync(resolved, "GET", resourceType: "stylesheet", cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    if (cssResp.IsSuccessStatusCode)
                     {
-                        _stylesheets.Add(CssParser.ParseStylesheet(cssText));
+                        var cssText = cssResp.GetBodyAsString();
+                        if (!string.IsNullOrWhiteSpace(cssText))
+                        {
+                            _linkStylesheets[linkEl] = CssParser.ParseStylesheet(cssText);
+                        }
                     }
                 }
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
-            {
-                _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
+                {
+                    _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                }
             }
         }
+
+        _stylesDirty = true;
+        RebuildActiveStylesheets();
     }
 
     private async Task LoadImagesAsync(bool loadExternalResources, CancellationToken cancellationToken)
@@ -778,7 +797,7 @@ public sealed class BrowserPage
 
     private void InitializeJsRuntime()
     {
-        _jsRuntime = new JsRuntime();
+        _jsRuntime = new JsRuntime(maxSteps: 5_000_000);
         _jsCallbacks = new JsHostCallbacks
         {
             OnConsole = entry => _consoleLogs.Add(entry),
@@ -861,12 +880,37 @@ public sealed class BrowserPage
                 }
             },
             OnAlert = message => _consoleLogs.Add(new JsConsoleEntry("info", $"[alert] {message}", DateTimeOffset.UtcNow)),
-            OnDomMutated = InvalidateLayout,
+            OnDomMutated = () =>
+            {
+                _stylesDirty = true;
+                InvalidateLayout();
+            },
             GetStorageBucket = (origin, isSession) => Context.GetStorageBucket(origin, isSession),
             GetComputedStyleProperty = (el, propName) =>
             {
                 var styles = EnsureStyles();
                 return styles.TryGetValue(el, out var style) ? style.GetCssPropertyValue(propName) : string.Empty;
+            },
+            GetCurrentScript = () => _currentScript,
+            OnElementInserted = el =>
+            {
+                if (el.TagName == "script" && !_executedScripts.Contains(el))
+                {
+                    _pendingScripts.Enqueue(el);
+                }
+                else if (el.TagName == "style")
+                {
+                    _stylesDirty = true;
+                    InvalidateLayout();
+                }
+                else if (el.TagName == "link" &&
+                         !_loadedLinks.Contains(el) &&
+                         (el.GetAttribute("rel") ?? string.Empty)
+                             .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                             .Any(r => r.Equals("stylesheet", StringComparison.OrdinalIgnoreCase)))
+                {
+                    _pendingLinks.Enqueue(el);
+                }
             },
         };
 
@@ -904,17 +948,32 @@ public sealed class BrowserPage
         var scripts = CssSelector.QuerySelectorAll(Document, "script");
         foreach (var scriptEl in scripts)
         {
-            if (!IsExecutableScriptType(scriptEl.GetAttribute("type")))
-            {
-                continue;
-            }
+            await ExecuteScriptElementAsync(scriptEl, loadExternalResources, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
+    private async Task ExecuteScriptElementAsync(DomElement scriptEl, bool loadExternalResources, CancellationToken cancellationToken)
+    {
+        if (_jsRuntime is null || !_executedScripts.Add(scriptEl))
+        {
+            return;
+        }
+
+        if (scriptEl.HasAttribute("nomodule") || !IsExecutableScriptType(scriptEl.GetAttribute("type")))
+        {
+            return;
+        }
+
+        var prevScript = _currentScript;
+        _currentScript = scriptEl;
+        try
+        {
             var src = scriptEl.GetAttribute("src");
             if (!string.IsNullOrWhiteSpace(src))
             {
                 if (!loadExternalResources || Context.Network.IsResourceTypeBlocked("script"))
                 {
-                    continue;
+                    return;
                 }
 
                 var resolved = BrowserNetworkClient.ResolveUrl(Url, src);
@@ -925,15 +984,18 @@ public sealed class BrowserPage
                     if (resp.IsSuccessStatusCode)
                     {
                         ExecuteScriptSafely(resp.GetBodyAsString(), resolved);
+                        DispatchEventIfEnabled(scriptEl, "load", bubbles: false, cancelable: false);
                     }
                     else
                     {
                         _consoleLogs.Add(new JsConsoleEntry("warn", $"Script {resolved} returned HTTP {resp.StatusCode}", DateTimeOffset.UtcNow));
+                        DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
                     }
                 }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
                 {
                     _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load script {resolved}: {ex.Message}", DateTimeOffset.UtcNow));
+                    DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
                 }
             }
             else
@@ -944,6 +1006,214 @@ public sealed class BrowserPage
                     ExecuteScriptSafely(inline, Url);
                 }
             }
+        }
+        finally
+        {
+            _currentScript = prevScript;
+        }
+    }
+
+    private sealed record DynamicFetchResult(
+        DomElement Element,
+        string ResolvedUrl,
+        NetworkResponse? Response,
+        string? Error);
+
+    private async Task<DynamicFetchResult> FetchDynamicResourceAsync(
+        DomElement element,
+        string resolvedUrl,
+        string resourceType,
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var resp = await FetchTrackedAsync(resolvedUrl, "GET", resourceType: resourceType, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            return new DynamicFetchResult(element, resolvedUrl, resp, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or NotSupportedException or ArgumentException or UnauthorizedAccessException)
+        {
+            return new DynamicFetchResult(element, resolvedUrl, null, ex.Message);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task ProcessPendingDynamicResourcesAsync(bool loadExternalResources, CancellationToken cancellationToken)
+    {
+        if (!loadExternalResources || _jsRuntime is null)
+        {
+            return;
+        }
+
+        const int maxRounds = 24;
+        const int maxDurationMs = 12_000;
+        const int maxConcurrency = 8;
+
+        var budget = Stopwatch.StartNew();
+        using var gate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+
+        for (var round = 0; round < maxRounds && budget.ElapsedMilliseconds < maxDurationMs; round++)
+        {
+            var linksBatch = new List<(DomElement Element, string Url)>();
+            while (_pendingLinks.Count > 0)
+            {
+                var linkEl = _pendingLinks.Dequeue();
+                if (_loadedLinks.Contains(linkEl)) continue;
+                var href = linkEl.GetAttribute("href");
+                if (string.IsNullOrWhiteSpace(href))
+                {
+                    continue;
+                }
+                _loadedLinks.Add(linkEl);
+                if (Context.Network.IsResourceTypeBlocked("stylesheet"))
+                {
+                    continue;
+                }
+                linksBatch.Add((linkEl, BrowserNetworkClient.ResolveUrl(Url, href)));
+            }
+
+            var scriptItems = new List<(DomElement Element, string? Url)>();
+            var externalScriptFetches = new List<(DomElement Element, string Url)>();
+            while (_pendingScripts.Count > 0)
+            {
+                var scriptEl = _pendingScripts.Dequeue();
+                if (_executedScripts.Contains(scriptEl)) continue;
+                if (scriptEl.HasAttribute("nomodule") || !IsExecutableScriptType(scriptEl.GetAttribute("type")))
+                {
+                    _executedScripts.Add(scriptEl);
+                    continue;
+                }
+
+                var src = scriptEl.GetAttribute("src");
+                if (!string.IsNullOrWhiteSpace(src))
+                {
+                    if (Context.Network.IsResourceTypeBlocked("script"))
+                    {
+                        _executedScripts.Add(scriptEl);
+                        continue;
+                    }
+                    var resolved = BrowserNetworkClient.ResolveUrl(Url, src);
+                    scriptItems.Add((scriptEl, resolved));
+                    externalScriptFetches.Add((scriptEl, resolved));
+                }
+                else
+                {
+                    scriptItems.Add((scriptEl, null));
+                }
+            }
+
+            if (linksBatch.Count == 0 && scriptItems.Count == 0)
+            {
+                if (_jsRuntime.HasPendingDueTasks(JsRuntime.DefaultMaxTimerAdvanceMs))
+                {
+                    DrainJsAndInvalidate();
+                    if (_pendingLinks.Count > 0 || _pendingScripts.Count > 0)
+                    {
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            // Fetch all pending stylesheets and external scripts in parallel with bounded concurrency.
+            var linkTasks = new Task<DynamicFetchResult>[linksBatch.Count];
+            for (var i = 0; i < linksBatch.Count; i++)
+            {
+                linkTasks[i] = FetchDynamicResourceAsync(
+                    linksBatch[i].Element,
+                    linksBatch[i].Url,
+                    "stylesheet",
+                    gate,
+                    cancellationToken);
+            }
+
+            var scriptTasks = new Task<DynamicFetchResult>[externalScriptFetches.Count];
+            for (var i = 0; i < externalScriptFetches.Count; i++)
+            {
+                scriptTasks[i] = FetchDynamicResourceAsync(
+                    externalScriptFetches[i].Element,
+                    externalScriptFetches[i].Url,
+                    "script",
+                    gate,
+                    cancellationToken);
+            }
+
+            var linkResults = linkTasks.Length > 0 ? await Task.WhenAll(linkTasks).ConfigureAwait(false) : [];
+            var scriptResults = scriptTasks.Length > 0 ? await Task.WhenAll(scriptTasks).ConfigureAwait(false) : [];
+
+            var scriptResultMap = new Dictionary<DomElement, DynamicFetchResult>(scriptResults.Length, ReferenceEqualityComparer.Instance);
+            foreach (var sr in scriptResults)
+            {
+                scriptResultMap[sr.Element] = sr;
+            }
+
+            // Apply fetched stylesheets and dispatch load/error in queue order.
+            foreach (var res in linkResults)
+            {
+                if (res.Response is { IsSuccessStatusCode: true } resp)
+                {
+                    var cssText = resp.GetBodyAsString();
+                    if (!string.IsNullOrWhiteSpace(cssText))
+                    {
+                        _linkStylesheets[res.Element] = CssParser.ParseStylesheet(cssText);
+                        _stylesDirty = true;
+                        InvalidateLayout();
+                    }
+                    DispatchEventIfEnabled(res.Element, "load", bubbles: false, cancelable: false);
+                }
+                else
+                {
+                    if (res.Error is not null)
+                    {
+                        _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load stylesheet {res.ResolvedUrl}: {res.Error}", DateTimeOffset.UtcNow));
+                    }
+                    DispatchEventIfEnabled(res.Element, "error", bubbles: false, cancelable: false);
+                }
+            }
+
+            // Execute inline & fetched external scripts in exact original queue order.
+            foreach (var (scriptEl, resolvedUrl) in scriptItems)
+            {
+                if (!_executedScripts.Add(scriptEl)) continue;
+                var prevScript = _currentScript;
+                _currentScript = scriptEl;
+                try
+                {
+                    if (resolvedUrl is null)
+                    {
+                        var inline = scriptEl.TextContent;
+                        if (!string.IsNullOrWhiteSpace(inline))
+                        {
+                            ExecuteScriptSafely(inline, Url);
+                        }
+                    }
+                    else if (scriptResultMap.TryGetValue(scriptEl, out var res))
+                    {
+                        if (res.Response is { IsSuccessStatusCode: true } resp)
+                        {
+                            ExecuteScriptSafely(resp.GetBodyAsString(), res.ResolvedUrl);
+                            DispatchEventIfEnabled(scriptEl, "load", bubbles: false, cancelable: false);
+                        }
+                        else
+                        {
+                            var detail = res.Error ?? (res.Response is not null ? $"HTTP {res.Response.StatusCode}" : "unknown error");
+                            _consoleLogs.Add(new JsConsoleEntry("warn", $"Failed to load script {res.ResolvedUrl}: {detail}", DateTimeOffset.UtcNow));
+                            DispatchEventIfEnabled(scriptEl, "error", bubbles: false, cancelable: false);
+                        }
+                    }
+                }
+                finally
+                {
+                    _currentScript = prevScript;
+                }
+            }
+
+            DrainJsAndInvalidate();
         }
     }
 
@@ -1306,18 +1576,81 @@ public sealed class BrowserPage
         {
             try
             {
-                _jsRuntime.DrainMicrotasksAndTimers();
+                _jsRuntime.DrainMicrotasksAndTimers(256, JsRuntime.DefaultMaxTimerAdvanceMs);
             }
             catch (Exception ex)
             {
                 _consoleLogs.Add(new JsConsoleEntry("error", $"Microtask/timer error: {ex.Message}", DateTimeOffset.UtcNow));
             }
         }
+        _stylesDirty = true;
         InvalidateLayout();
+    }
+
+    private void RebuildActiveStylesheets()
+    {
+        _stylesheets.Clear();
+        var activeStyleElements = new HashSet<DomElement>(ReferenceEqualityComparer.Instance);
+
+        foreach (var el in CssSelector.QuerySelectorAll(Document, "style, link[rel][href]"))
+        {
+            if (el.TagName == "style")
+            {
+                activeStyleElements.Add(el);
+                var cssText = el.DynamicStyleRules is { } rules
+                    ? string.Join('\n', rules)
+                    : el.TextContent;
+
+                if (!string.IsNullOrWhiteSpace(cssText))
+                {
+                    if (!_styleSheetCache.TryGetValue(el, out var cached) ||
+                        !string.Equals(cached.Source, cssText, StringComparison.Ordinal))
+                    {
+                        cached = (cssText, CssParser.ParseStylesheet(cssText));
+                        _styleSheetCache[el] = cached;
+                    }
+                    _stylesheets.Add(cached.Sheet);
+                }
+                else
+                {
+                    _styleSheetCache.Remove(el);
+                }
+            }
+            else if (el.TagName == "link" && _linkStylesheets.TryGetValue(el, out var linkSheet))
+            {
+                _stylesheets.Add(linkSheet);
+            }
+        }
+
+        // Drop cache entries for removed <style> elements to avoid retaining detached DOM nodes.
+        if (_styleSheetCache.Count > activeStyleElements.Count)
+        {
+            List<DomElement>? toRemove = null;
+            foreach (var key in _styleSheetCache.Keys)
+            {
+                if (!activeStyleElements.Contains(key))
+                {
+                    (toRemove ??= []).Add(key);
+                }
+            }
+            if (toRemove is not null)
+            {
+                foreach (var key in toRemove)
+                {
+                    _styleSheetCache.Remove(key);
+                }
+            }
+        }
+
+        _stylesDirty = false;
     }
 
     private Dictionary<DomElement, ComputedStyle> EnsureStyles()
     {
+        if (_stylesDirty)
+        {
+            RebuildActiveStylesheets();
+        }
         if (_cachedStyles is null)
         {
             _cachedStyles = StyleResolver.ComputeStyles(Document, _stylesheets, ViewportWidth, ViewportHeight);

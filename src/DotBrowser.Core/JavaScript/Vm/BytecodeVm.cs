@@ -15,10 +15,29 @@ internal sealed class JsVmIterator
     }
 }
 
+internal sealed class JsGeneratorState
+{
+    public required JsFunction Function { get; init; }
+    public required JsBytecodeChunk Chunk { get; init; }
+    public required JsValue ThisArg { get; init; }
+    public required JsValue[] InitialArgs { get; init; }
+    public bool Started;
+    public bool Done;
+    public bool DidYield;
+    public bool IsDelegate;
+    public JsValue YieldedValue = JsValue.Undefined;
+    public JsValue[]? SavedStack;
+    public int SavedIp;
+    public JsVmCell[]? SavedCells;
+    public object[]? SavedTryEntries;
+    public JsValue? DelegateObject;
+    public JsVmIterator? DelegateArrayIter;
+}
+
 internal sealed class BytecodeVm
 {
     private const int InitialStackSize = 4096;
-    private const int MaxFrames = 512;
+    private const int MaxFrames = 4096;
     private const int InitialTryStackSize = 128;
 
     private enum PendingCompletionKind : byte
@@ -63,6 +82,7 @@ internal sealed class BytecodeVm
     private int _fp;
     private TryEntry[] _tryStack = new TryEntry[InitialTryStackSize];
     private int _tryTop;
+    private JsGeneratorState? _activeGenerator;
 
     public BytecodeVm(JsRuntime runtime)
     {
@@ -95,6 +115,46 @@ internal sealed class BytecodeVm
     private void GrowTryStack()
     {
         Array.Resize(ref _tryStack, _tryStack.Length * 2);
+    }
+
+    internal string FormatStackTrace(string errorName, string message, int skipFrames = 0)
+    {
+        var sb = new StringBuilder(128);
+        sb.Append(string.IsNullOrEmpty(errorName) ? "Error" : errorName);
+        if (!string.IsNullOrEmpty(message))
+        {
+            sb.Append(": ");
+            sb.Append(message);
+        }
+
+        var appended = 0;
+        var startIdx = _fp - 1 - skipFrames;
+        for (var i = startIdx; i >= 0 && appended < 25; i--)
+        {
+            ref var frame = ref _frames[i];
+            var fnName = frame.Callee?.Name;
+            if (string.IsNullOrEmpty(fnName))
+            {
+                fnName = frame.Chunk?.Name;
+            }
+
+            if (string.IsNullOrEmpty(fnName))
+            {
+                fnName = frame.Chunk is { IsScript: true } ? "<script>" : "<anonymous>";
+            }
+
+            sb.Append("\n    at ");
+            sb.Append(fnName);
+            sb.Append(" (<script>:0:0)");
+            appended++;
+        }
+
+        if (appended == 0)
+        {
+            sb.Append("\n    at <anonymous> (<script>:0:0)");
+        }
+
+        return sb.ToString();
     }
 
     public JsValue ExecuteScript(JsBytecodeChunk chunk)
@@ -131,6 +191,11 @@ internal sealed class BytecodeVm
             ? thisArg
             : (fn.BoundThis ?? (fn.IsArrow ? thisArg : (thisArg.IsNullOrUndefined ? JsValue.FromObject(_runtime.GlobalObject) : thisArg)));
 
+        if (chunk.IsGenerator && !isConstruct)
+        {
+            return CreateGeneratorObject(fn, chunk, effectiveThis, effectiveArgs);
+        }
+
         if (chunk.IsAsync && !isConstruct)
         {
             var promise = _runtime.CreatePromise(out var resolve, out var reject);
@@ -148,6 +213,217 @@ internal sealed class BytecodeVm
         }
 
         return InvokeCompiledSync(fn, chunk, effectiveThis, effectiveArgs, isConstruct);
+    }
+
+    private JsValue CreateGeneratorObject(JsFunction fn, JsBytecodeChunk chunk, JsValue thisArg, JsValue[] args)
+    {
+        var state = new JsGeneratorState
+        {
+            Function = fn,
+            Chunk = chunk,
+            ThisArg = thisArg,
+            InitialArgs = args,
+        };
+
+        var genObj = new JsObject(_runtime.ObjectPrototype)
+        {
+            ClassName = "Generator",
+            NativeHost = state,
+        };
+
+        genObj.DefineMethod("next", (rt, _, callArgs) =>
+        {
+            var sent = callArgs.Length > 0 ? callArgs[0] : JsValue.Undefined;
+            return ResumeGenerator(state, sent);
+        });
+
+        genObj.DefineMethod("return", (rt, _, callArgs) =>
+        {
+            var val = callArgs.Length > 0 ? callArgs[0] : JsValue.Undefined;
+            state.Done = true;
+            state.DelegateObject = null;
+            state.DelegateArrayIter = null;
+            state.SavedStack = null;
+            state.SavedCells = null;
+            state.SavedTryEntries = null;
+            return MakeIterResult(val, true);
+        });
+
+        genObj.DefineMethod("throw", (rt, _, callArgs) =>
+        {
+            var err = callArgs.Length > 0 ? callArgs[0] : JsValue.Undefined;
+            state.Done = true;
+            state.DelegateObject = null;
+            state.DelegateArrayIter = null;
+            throw new JsException(err);
+        });
+
+        genObj.DefineMethod(rtSymbolIteratorKey(), (_, thisVal, _) => thisVal);
+        return JsValue.FromObject(genObj);
+
+        string rtSymbolIteratorKey() =>
+            _runtime.SymbolIterator.PropertyKey;
+    }
+
+    private JsValue MakeIterResult(JsValue value, bool done)
+    {
+        var obj = new JsObject(_runtime.ObjectPrototype);
+        obj.SetProperty("value", value);
+        obj.SetProperty("done", done ? JsValue.True : JsValue.False);
+        return JsValue.FromObject(obj);
+    }
+
+    private JsValue ResumeGenerator(JsGeneratorState state, JsValue sentValue)
+    {
+        if (state.Done)
+        {
+            return MakeIterResult(JsValue.Undefined, true);
+        }
+
+        // Handle active yield* delegation
+        if (state.DelegateArrayIter is { } delArr)
+        {
+            if (delArr.Index < delArr.Items.Count)
+            {
+                return MakeIterResult(delArr.Items[delArr.Index++], false);
+            }
+            state.DelegateArrayIter = null;
+            sentValue = JsValue.Undefined;
+        }
+        else if (state.DelegateObject is { } delObj && delObj.AsObject is { } delTarget)
+        {
+            var nextFn = delTarget.GetProperty("next", _runtime);
+            if (nextFn.IsCallable)
+            {
+                var step = _runtime.Call(nextFn, delObj, sentValue);
+                if (step.AsObject is { } stepObj)
+                {
+                    if (!stepObj.GetProperty("done", _runtime).ToBoolean())
+                    {
+                        return MakeIterResult(stepObj.GetProperty("value", _runtime), false);
+                    }
+                    sentValue = stepObj.GetProperty("value", _runtime);
+                }
+            }
+            state.DelegateObject = null;
+        }
+
+        var prevGen = _activeGenerator;
+        var entryFp = _fp;
+        var savedSp = _sp;
+        var savedTryTop = _tryTop;
+        state.DidYield = false;
+        state.IsDelegate = false;
+        state.YieldedValue = JsValue.Undefined;
+        _activeGenerator = state;
+
+        try
+        {
+            var baseSlot = _sp;
+            if (!state.Started)
+            {
+                state.Started = true;
+                var chunk = state.Chunk;
+                EnsureStack(chunk.LocalCount + 32);
+                var copyCount = Math.Min(state.InitialArgs.Length, chunk.ParamCount);
+                for (var i = 0; i < copyCount; i++)
+                {
+                    _stack[baseSlot + i] = state.InitialArgs[i];
+                }
+                for (var i = copyCount; i < chunk.LocalCount; i++)
+                {
+                    _stack[baseSlot + i] = JsValue.Undefined;
+                }
+                _sp = baseSlot + chunk.LocalCount;
+                var rawArgs = (chunk.NeedsArguments || chunk.HasRestParam) ? state.InitialArgs : null;
+                PushFrame(
+                    chunk,
+                    callee: state.Function,
+                    thisArg: state.ThisArg,
+                    superClass: state.Function.SuperClass,
+                    upvalues: state.Function.Upvalues,
+                    rawArgs: rawArgs,
+                    baseSlot: baseSlot,
+                    isConstruct: false,
+                    skipLocalInit: true);
+            }
+            else
+            {
+                var saved = state.SavedStack ?? [];
+                EnsureStack(saved.Length + 32);
+                Array.Copy(saved, 0, _stack, baseSlot, saved.Length);
+                _sp = baseSlot + saved.Length;
+                _stack[_sp++] = sentValue;
+
+                PushFrame(
+                    state.Chunk,
+                    callee: state.Function,
+                    thisArg: state.ThisArg,
+                    superClass: state.Function.SuperClass,
+                    upvalues: state.Function.Upvalues,
+                    rawArgs: (state.Chunk.NeedsArguments || state.Chunk.HasRestParam) ? state.InitialArgs : null,
+                    baseSlot: baseSlot,
+                    isConstruct: false,
+                    skipLocalInit: true);
+                _frames[entryFp].Ip = state.SavedIp;
+                _frames[entryFp].Cells = state.SavedCells;
+
+                if (state.SavedTryEntries is { Length: > 0 } savedTries)
+                {
+                    for (var i = 0; i < savedTries.Length; i++)
+                    {
+                        if (_tryTop >= _tryStack.Length) GrowTryStack();
+                        var entry = (TryEntry)savedTries[i];
+                        entry.FrameIndex = entryFp;
+                        _tryStack[_tryTop++] = entry;
+                    }
+                }
+            }
+
+            var ret = RunLoop(entryFp);
+            if (state.DidYield)
+            {
+                state.DidYield = false;
+                if (state.IsDelegate)
+                {
+                    state.IsDelegate = false;
+                    var delVal = state.YieldedValue;
+                    if (delVal.AsObject is { } dobj && dobj.GetProperty(_runtime.SymbolIterator.PropertyKey, _runtime).IsCallable)
+                    {
+                        var iterFn = dobj.GetProperty(_runtime.SymbolIterator.PropertyKey, _runtime);
+                        var iter = _runtime.Call(iterFn, delVal);
+                        state.DelegateObject = iter;
+                        return ResumeGenerator(state, JsValue.Undefined);
+                    }
+                    var items = _runtime.GetIterableValues(delVal);
+                    state.DelegateArrayIter = new JsVmIterator(items);
+                    return ResumeGenerator(state, JsValue.Undefined);
+                }
+
+                return MakeIterResult(state.YieldedValue, false);
+            }
+
+            state.Done = true;
+            state.SavedStack = null;
+            state.SavedCells = null;
+            state.SavedTryEntries = null;
+            return MakeIterResult(ret, true);
+        }
+        catch
+        {
+            state.Done = true;
+            state.SavedStack = null;
+            state.SavedCells = null;
+            state.SavedTryEntries = null;
+            _fp = entryFp;
+            _sp = savedSp;
+            _tryTop = savedTryTop;
+            throw;
+        }
+        finally
+        {
+            _activeGenerator = prevGen;
+        }
     }
 
     private JsValue InvokeCompiledSync(JsFunction fn, JsBytecodeChunk chunk, JsValue thisArg, JsValue[] args, bool isConstruct)
@@ -366,16 +642,34 @@ internal sealed class BytecodeVm
                             break;
 
                         case JsOpCode.InitLocalCell:
-                            frame.Cells![instr.A] = new JsVmCell(_stack[--_sp], isConst: instr.B != 0);
+                        {
+                            var val = _stack[--_sp];
+                            var isConst = instr.B != 0;
+                            var existing = frame.Cells![instr.A];
+                            if (existing is not null && !existing.Initialized)
+                            {
+                                existing.Value = val;
+                                existing.IsConst = isConst;
+                                existing.Initialized = true;
+                            }
+                            else
+                            {
+                                frame.Cells[instr.A] = new JsVmCell(val, isConst, initialized: true);
+                            }
+
                             break;
+                        }
 
                         case JsOpCode.LoadLocalCell:
-                            _stack[_sp++] = frame.Cells![instr.A].Value;
+                        {
+                            var cell = frame.Cells![instr.A];
+                            _stack[_sp++] = cell is not null ? cell.Value : JsValue.Undefined;
                             break;
+                        }
 
                         case JsOpCode.StoreLocalCell:
                         {
-                            var cell = frame.Cells![instr.A];
+                            var cell = frame.Cells![instr.A] ??= new JsVmCell(JsValue.Undefined, isConst: false, initialized: false);
                             if (cell.IsConst)
                             {
                                 frame.Ip = ip;
@@ -388,7 +682,7 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.StoreLocalCellPop:
                         {
-                            var cell = frame.Cells![instr.A];
+                            var cell = frame.Cells![instr.A] ??= new JsVmCell(JsValue.Undefined, isConst: false, initialized: false);
                             if (cell.IsConst)
                             {
                                 frame.Ip = ip;
@@ -554,7 +848,7 @@ internal sealed class BytecodeVm
 
                         case JsOpCode.IncLocalCell:
                         {
-                            var cell = frame.Cells![instr.A];
+                            var cell = frame.Cells![instr.A] ??= new JsVmCell(JsValue.Undefined, isConst: false, initialized: false);
                             if (cell.IsConst)
                             {
                                 frame.Ip = ip;
@@ -856,9 +1150,19 @@ internal sealed class BytecodeVm
                             }
 
                             var propKey = _runtime.ToPropertyKey(l);
-                            var has = r.AsObject is JsProxy proxy
-                                ? proxy.HasPropertyWithRuntime(propKey, _runtime)
-                                : r.AsObject.HasProperty(propKey);
+                            bool has;
+                            if (r.AsObject is JsProxy proxy)
+                            {
+                                has = proxy.HasPropertyWithRuntime(propKey, _runtime);
+                            }
+                            else
+                            {
+                                has = r.AsObject.HasProperty(propKey);
+                                if (!has && r.AsObject.Prototype is null && r.Kind is JsValueKind.NativeFunction or JsValueKind.Function)
+                                {
+                                    has = _runtime.FunctionPrototype.HasProperty(propKey);
+                                }
+                            }
                             _stack[_sp - 1] = JsValue.FromBoolean(has);
                             break;
                         }
@@ -1270,6 +1574,11 @@ internal sealed class BytecodeVm
                             }
 
                             frame.Ip = ip;
+                            if (method.IsNullOrUndefined)
+                            {
+                                throw _runtime.CreateJsException("TypeError", $"{cache.Key} is not a function");
+                            }
+
                             if (DispatchCall(method, receiver, callBase, callBase + 1, argc, isConstruct: false))
                             {
                                 goto ReloadFrame;
@@ -1310,6 +1619,11 @@ internal sealed class BytecodeVm
                             }
 
                             frame.Ip = ip;
+                            if (method.IsNullOrUndefined)
+                            {
+                                throw _runtime.CreateJsException("TypeError", $"{cache.Key} is not a function");
+                            }
+
                             if (DispatchCall(method, receiver, callBase, callBase + 1, argc, isConstruct: false))
                             {
                                 goto ReloadFrame;
@@ -1641,6 +1955,62 @@ internal sealed class BytecodeVm
                             break;
                         }
 
+                        case JsOpCode.Yield:
+                        {
+                            var yielded = _stack[--_sp];
+                            var gen = _activeGenerator;
+                            if (gen is not null && _fp - 1 == entryFp)
+                            {
+                                var stackLen = _sp - baseSlot;
+                                var snapshot = new JsValue[stackLen];
+                                Array.Copy(_stack, baseSlot, snapshot, 0, stackLen);
+                                gen.SavedStack = snapshot;
+                                gen.SavedIp = ip;
+                                gen.SavedCells = frame.Cells;
+                                var tryCount = _tryTop - frame.TryBase;
+                                if (tryCount > 0)
+                                {
+                                    var tries = new object[tryCount];
+                                    for (var ti = 0; ti < tryCount; ti++)
+                                    {
+                                        tries[ti] = _tryStack[frame.TryBase + ti];
+                                    }
+                                    gen.SavedTryEntries = tries;
+                                }
+                                else
+                                {
+                                    gen.SavedTryEntries = null;
+                                }
+                                gen.DidYield = true;
+                                gen.IsDelegate = instr.A != 0;
+                                gen.YieldedValue = yielded;
+                                _fp = entryFp;
+                                _sp = baseSlot;
+                                _tryTop = frame.TryBase;
+                                return yielded;
+                            }
+                            _stack[_sp++] = yielded;
+                            break;
+                        }
+
+                        case JsOpCode.DynamicImport:
+                        {
+                            var spec = _runtime.ToJsString(_stack[_sp - 1]);
+                            var err = _runtime.CreateError("TypeError", $"Dynamic import('{spec}') is not supported.");
+                            var p = _runtime.CreatePromise(out _, out var reject);
+                            reject(err);
+                            _stack[_sp - 1] = p;
+                            break;
+                        }
+
+                        case JsOpCode.ImportMeta:
+                        {
+                            var meta = new JsObject(_runtime.ObjectPrototype);
+                            meta.SetProperty("url", JsValue.FromString(_runtime.Host.GetUrl?.Invoke() ?? string.Empty));
+                            _stack[_sp++] = JsValue.FromObject(meta);
+                            break;
+                        }
+
                         case JsOpCode.PushTry:
                         {
                             if (_tryTop >= _tryStack.Length)
@@ -1780,6 +2150,7 @@ internal sealed class BytecodeVm
         if (callee.Kind == JsValueKind.Function &&
             callee.FunctionValue is { CompiledChunk: JsBytecodeChunk calleeChunk } fn &&
             !calleeChunk.IsAsync &&
+            !calleeChunk.IsGenerator &&
             fn.BoundArgs is null)
         {
             var effectiveThis = isConstruct
@@ -1847,6 +2218,7 @@ internal sealed class BytecodeVm
         if (callee.Kind == JsValueKind.Function &&
             callee.FunctionValue is { CompiledChunk: JsBytecodeChunk calleeChunk, IsArrow: false } fn &&
             !calleeChunk.IsAsync &&
+            !calleeChunk.IsGenerator &&
             fn.BoundArgs is null &&
             fn.NativeHost is null)
         {
@@ -1884,7 +2256,9 @@ internal sealed class BytecodeVm
             for (var i = 0; i < nested.UpvalueDescs.Length; i++)
             {
                 var desc = nested.UpvalueDescs[i];
-                upvalues[i] = desc.IsLocal ? frame.Cells![desc.Index] : frame.Upvalues![desc.Index];
+                upvalues[i] = desc.IsLocal
+                    ? (frame.Cells![desc.Index] ??= new JsVmCell(JsValue.Undefined, isConst: false, initialized: false))
+                    : (frame.Upvalues![desc.Index] ??= new JsVmCell(JsValue.Undefined, isConst: false, initialized: false));
             }
         }
 
@@ -1993,7 +2367,17 @@ internal sealed class BytecodeVm
                     {
                         if (frame.Chunk.LocalIsCell[slot])
                         {
-                            frame.Cells![slot] = new JsVmCell(thrownValue, isConst: false);
+                            var existing = frame.Cells![slot];
+                            if (existing is not null && !existing.Initialized)
+                            {
+                                existing.Value = thrownValue;
+                                existing.IsConst = false;
+                                existing.Initialized = true;
+                            }
+                            else
+                            {
+                                frame.Cells[slot] = new JsVmCell(thrownValue, isConst: false, initialized: true);
+                            }
                         }
                         else
                         {
@@ -2060,7 +2444,7 @@ internal sealed class BytecodeVm
     {
         if (target.IsNullOrUndefined)
         {
-            throw _runtime.CreateJsException("TypeError", $"Cannot read properties of {(target.IsNull ? "null" : "undefined")}");
+            throw _runtime.CreateJsException("TypeError", $"Cannot read properties of {(target.IsNull ? "null" : "undefined")} (reading '{cache.Key}')");
         }
 
         var val = _runtime.GetMemberValue(target, cache.Key);

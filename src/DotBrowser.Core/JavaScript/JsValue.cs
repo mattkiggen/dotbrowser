@@ -49,6 +49,8 @@ public sealed class JsHostCallbacks
     public Action? OnDomMutated { get; set; }
     public Func<DomElement, string, string>? GetComputedStyleProperty { get; set; }
     public Func<string, bool, Dictionary<string, string>>? GetStorageBucket { get; set; }
+    public Action<DomElement>? OnElementInserted { get; set; }
+    public Func<DomElement?>? GetCurrentScript { get; set; }
 }
 
 public delegate JsValue JsNativeCallback(JsRuntime runtime, JsValue thisArg, JsValue[] args);
@@ -106,11 +108,13 @@ internal sealed class JsVmCell
 {
     public JsValue Value;
     public bool IsConst;
+    public bool Initialized;
 
-    public JsVmCell(JsValue value, bool isConst = false)
+    public JsVmCell(JsValue value, bool isConst = false, bool initialized = true)
     {
         Value = value;
         IsConst = isConst;
+        Initialized = initialized;
     }
 }
 
@@ -812,6 +816,7 @@ public sealed class JsFunction : JsObject
     internal JsEnvironment Closure { get; }
     public bool IsArrow { get; }
     public bool IsAsync { get; }
+    public bool IsGenerator { get; set; }
     public bool IsClassConstructor { get; set; }
     public JsValue? SuperClass { get; set; }
     public JsValue? BoundThis { get; set; }

@@ -22,6 +22,7 @@ public static class LayoutEngine
         public required int ViewportWidth { get; init; }
         public required int ViewportHeight { get; init; }
         public List<PendingPositioned> FixedElements { get; } = [];
+        public Dictionary<DomElement, float> IntrinsicWidthCache { get; } = [];
     }
 
     public static LayoutTree ComputeLayout(
@@ -72,7 +73,7 @@ public static class LayoutEngine
 
         if (rootElement is not null && rootStyle.Display != CssDisplay.None)
         {
-            LayoutBlockElement(rootBox, rootElement, 0f, 0f, vw, ctx, listCounter: 0, positionedAncestor: null);
+            LayoutBlockElement(rootBox, rootElement, 0f, 0f, vw, ctx, listCounter: 0, positionedAncestor: null, explicitContainingHeight: vh);
             if (rootBox.Width < vw)
             {
                 rootBox.Width = vw;
@@ -196,15 +197,21 @@ public static class LayoutEngine
         LayoutContext ctx,
         int listCounter,
         LayoutBox? positionedAncestor,
-        float? explicitContainingHeight = null)
+        float? explicitContainingHeight = null,
+        float? forcedBorderBoxWidth = null,
+        float? forcedBorderBoxHeight = null)
     {
         var style = box.Style;
         var horizPadBorder = style.PaddingLeft + style.PaddingRight + style.BorderLeftWidth + style.BorderRightWidth;
         var vertPadBorder = style.PaddingTop + style.PaddingBottom + style.BorderTopWidth + style.BorderBottomWidth;
-        var pctHeightBase = explicitContainingHeight ?? ctx.ViewportHeight;
+        var pctHeightBase = explicitContainingHeight;
 
         float borderBoxWidth;
-        if (element.TagName == "hr")
+        if (forcedBorderBoxWidth.HasValue)
+        {
+            borderBoxWidth = forcedBorderBoxWidth.Value;
+        }
+        else if (element.TagName == "hr")
         {
             borderBoxWidth = ResolveBoxWidth(style, availableWidth, horizPadBorder) ??
                              Math.Max(0f, availableWidth - style.MarginLeft - style.MarginRight);
@@ -281,10 +288,13 @@ public static class LayoutEngine
             localAbsolutes = [];
         }
 
+        var explicitH = forcedBorderBoxHeight ?? ResolveBoxHeight(style, pctHeightBase, vertPadBorder);
+        var childContainingHeight = explicitH.HasValue ? Math.Max(0f, explicitH.Value - vertPadBorder) : (float?)null;
+
         float innerHeight;
         if (style.Display is CssDisplay.Flex or CssDisplay.InlineFlex)
         {
-            innerHeight = LayoutFlexContainer(box, element, contentX, contentY, contentWidth, ctx, nextPosAncestor, localAbsolutes);
+            innerHeight = LayoutFlexContainer(box, element, contentX, contentY, contentWidth, ctx, nextPosAncestor, localAbsolutes, childContainingHeight);
         }
         else if (style.Display == CssDisplay.Grid)
         {
@@ -297,7 +307,7 @@ public static class LayoutEngine
         else if (IsFormOrReplacedElement(element))
         {
             var intrinsic = MeasureIntrinsicSize(element, style, contentWidth);
-            if (!style.Width.HasValue && !style.WidthPercent.HasValue)
+            if (!forcedBorderBoxWidth.HasValue && !style.Width.HasValue && !style.WidthPercent.HasValue)
             {
                 box.Width = ClampWidth(intrinsic.Width, style, horizPadBorder);
             }
@@ -305,10 +315,9 @@ public static class LayoutEngine
         }
         else
         {
-            innerHeight = LayoutBlockChildren(box, element, contentX, contentY, contentWidth, ctx, nextPosAncestor, localAbsolutes);
+            innerHeight = LayoutBlockChildren(box, element, contentX, contentY, contentWidth, ctx, nextPosAncestor, localAbsolutes, childContainingHeight);
         }
 
-        var explicitH = ResolveBoxHeight(style, pctHeightBase, vertPadBorder);
         var borderBoxHeight = explicitH ?? (innerHeight + vertPadBorder);
         borderBoxHeight = ClampHeight(borderBoxHeight, style, vertPadBorder);
         box.Height = borderBoxHeight;
@@ -363,7 +372,7 @@ public static class LayoutEngine
         }
         else
         {
-            width = Math.Min(containingRect.Width, Math.Max(0f, EstimateIntrinsicInlineWidth(element, style) + hPadBorder));
+            width = Math.Min(containingRect.Width, Math.Max(0f, EstimateIntrinsicInlineWidth(element, style, ctx)));
         }
 
         width = ClampWidth(width, style, hPadBorder);
@@ -432,7 +441,8 @@ public static class LayoutEngine
         float contentWidth,
         LayoutContext ctx,
         LayoutBox? positionedAncestor,
-        List<PendingPositioned>? localAbsolutes)
+        List<PendingPositioned>? localAbsolutes,
+        float? explicitContainingHeight = null)
     {
         var cursorY = contentY;
         var prevMarginBottom = 0f;
@@ -584,7 +594,7 @@ public static class LayoutEngine
                     var floatWidth = ResolveBoxWidth(childStyle, contentWidth, hPadBorder) ??
                                      (IsFormOrReplacedElement(childEl)
                                          ? MeasureIntrinsicSize(childEl, childStyle, contentWidth).Width
-                                         : Math.Min(contentWidth, EstimateIntrinsicInlineWidth(childEl, childStyle) + hPadBorder));
+                                         : Math.Min(contentWidth, EstimateIntrinsicInlineWidth(childEl, childStyle, ctx)));
                     floatWidth = ClampWidth(floatWidth, childStyle, hPadBorder);
                     var outerFloatW = floatWidth + childStyle.MarginLeft + childStyle.MarginRight;
 
@@ -670,7 +680,7 @@ public static class LayoutEngine
                     };
 
                     var targetY = cursorY + collapsedGap - childStyle.MarginTop;
-                    LayoutBlockElement(childBox, childEl, contentX, targetY, contentWidth, ctx, listIndex, positionedAncestor);
+                    LayoutBlockElement(childBox, childEl, contentX, targetY, contentWidth, ctx, listIndex, positionedAncestor, explicitContainingHeight);
                     parentBox.Children.Add(childBox);
 
                     cursorY = childBox.Y + childBox.Height;
@@ -1075,7 +1085,7 @@ public static class LayoutEngine
                     var horizPadBorder = elStyle.PaddingLeft + elStyle.PaddingRight + elStyle.BorderLeftWidth + elStyle.BorderRightWidth;
                     var vertPadBorder = elStyle.PaddingTop + elStyle.PaddingBottom + elStyle.BorderTopWidth + elStyle.BorderBottomWidth;
                     atomicBox.Width = ResolveBoxWidth(elStyle, ctx.ViewportWidth, horizPadBorder) ?? intrinsic.Width;
-                    atomicBox.Height = ResolveBoxHeight(elStyle, ctx.ViewportHeight, vertPadBorder) ?? intrinsic.Height;
+                    atomicBox.Height = ResolveBoxHeight(elStyle, null, vertPadBorder) ?? intrinsic.Height;
                     atomicBox.Width = ClampWidth(atomicBox.Width, elStyle, horizPadBorder);
                     atomicBox.Height = ClampHeight(atomicBox.Height, elStyle, vertPadBorder);
                     atomicBox.UpdateBoxRects();
@@ -1084,7 +1094,7 @@ public static class LayoutEngine
                 {
                     var horizPadBorder = elStyle.PaddingLeft + elStyle.PaddingRight + elStyle.BorderLeftWidth + elStyle.BorderRightWidth;
                     var estWidth = ResolveBoxWidth(elStyle, ctx.ViewportWidth, horizPadBorder) ??
-                                   Math.Min(ctx.ViewportWidth, EstimateIntrinsicInlineWidth(el, elStyle) + horizPadBorder);
+                                   Math.Min(ctx.ViewportWidth, EstimateIntrinsicInlineWidth(el, elStyle, ctx));
                     LayoutBlockElement(atomicBox, el, 0f, 0f, estWidth + elStyle.MarginLeft + elStyle.MarginRight, ctx, 0, positionedAncestor);
                 }
 
@@ -1537,7 +1547,8 @@ public static class LayoutEngine
         float contentWidth,
         LayoutContext ctx,
         LayoutBox? positionedAncestor,
-        List<PendingPositioned>? localAbsolutes)
+        List<PendingPositioned>? localAbsolutes,
+        float? explicitInnerHeight = null)
     {
         var style = flexBox.Style;
         var direction = style.FlexDirection.ToLowerInvariant();
@@ -1581,14 +1592,16 @@ public static class LayoutEngine
                 float basis;
                 if (childStyle.FlexBasis.HasValue)
                 {
-                    basis = childStyle.FlexBasis.Value;
+                    basis = string.Equals(childStyle.BoxSizing, "border-box", StringComparison.OrdinalIgnoreCase)
+                        ? Math.Max(0f, childStyle.FlexBasis.Value)
+                        : Math.Max(0f, childStyle.FlexBasis.Value + horizPadBorder);
                 }
                 else if (isRow)
                 {
                     basis = ResolveBoxWidth(childStyle, contentWidth, horizPadBorder) ??
                             (IsFormOrReplacedElement(childEl)
                                 ? MeasureIntrinsicSize(childEl, childStyle, contentWidth).Width
-                                : EstimateIntrinsicInlineWidth(childEl, childStyle) + horizPadBorder);
+                                : EstimateIntrinsicInlineWidth(childEl, childStyle, ctx));
                 }
                 else
                 {
@@ -1671,28 +1684,113 @@ public static class LayoutEngine
             for (var li = 0; li < lines.Count; li++)
             {
                 var line = lines[li];
-                var totalBasis = 0f;
-                var totalGrow = 0f;
-                var totalShrink = 0f;
+                var totalGaps = Math.Max(0, line.Count - 1) * mainGap;
                 var totalMargins = 0f;
+                var itemWidths = new float[line.Count];
+                var itemMinWidths = new float[line.Count];
+                var itemMaxWidths = new float[line.Count];
+                var frozen = new bool[line.Count];
+
                 for (var i = 0; i < line.Count; i++)
                 {
-                    totalBasis += line[i].BaseWidth;
-                    totalGrow += line[i].Style.FlexGrow;
-                    totalShrink += line[i].Style.FlexShrink;
-                    totalMargins += line[i].Style.MarginLeft + line[i].Style.MarginRight;
+                    var itemStyle = line[i].Style;
+                    var itemHPadBorder = itemStyle.PaddingLeft + itemStyle.PaddingRight + itemStyle.BorderLeftWidth + itemStyle.BorderRightWidth;
+                    var isBorderBox = string.Equals(itemStyle.BoxSizing, "border-box", StringComparison.OrdinalIgnoreCase);
+                    totalMargins += itemStyle.MarginLeft + itemStyle.MarginRight;
+
+                    var minW = 0f;
+                    if (itemStyle.MinWidth.HasValue)
+                    {
+                        minW = isBorderBox ? itemStyle.MinWidth.Value : itemStyle.MinWidth.Value + itemHPadBorder;
+                    }
+                    else if (itemStyle.Overflow is not ("hidden" or "clip"))
+                    {
+                        // CSS Flexbox automatic min-width for non-shrinking controls / nowrap items
+                        var el = line[i].Element;
+                        var isNonShrinkableControl = el.TagName == "button" ||
+                            (el.TagName == "input" && (el.GetAttribute("type") ?? "text").ToLowerInvariant() is "submit" or "button" or "reset");
+                        if (isNonShrinkableControl || string.Equals(itemStyle.WhiteSpace, "nowrap", StringComparison.OrdinalIgnoreCase))
+                        {
+                            minW = line[i].BaseWidth;
+                        }
+                    }
+
+                    var maxW = float.PositiveInfinity;
+                    if (itemStyle.MaxWidth.HasValue)
+                    {
+                        maxW = isBorderBox ? itemStyle.MaxWidth.Value : itemStyle.MaxWidth.Value + itemHPadBorder;
+                    }
+
+                    itemMinWidths[i] = Math.Max(0f, minW);
+                    itemMaxWidths[i] = Math.Max(itemMinWidths[i], maxW);
+                    itemWidths[i] = Math.Clamp(line[i].BaseWidth, itemMinWidths[i], itemMaxWidths[i]);
                 }
 
-                var totalGaps = Math.Max(0, line.Count - 1) * mainGap;
-                var freeSpace = contentWidth - totalBasis - totalMargins - totalGaps;
+                // CSS Flexbox §9.7 iterative grow/shrink with min/max clamping
+                var initialUsed = totalGaps + totalMargins;
+                for (var i = 0; i < line.Count; i++) initialUsed += itemWidths[i];
+                var initialFree = contentWidth - initialUsed;
 
-                var itemWidths = new float[line.Count];
-                for (var i = 0; i < line.Count; i++)
+                if (Math.Abs(initialFree) > 0.5f)
                 {
-                    var w = line[i].BaseWidth;
-                    if (freeSpace > 0f && totalGrow > 0f) w += freeSpace * (line[i].Style.FlexGrow / totalGrow);
-                    else if (freeSpace < 0f && totalShrink > 0f) w = Math.Max(0f, w + freeSpace * (line[i].Style.FlexShrink / totalShrink));
-                    itemWidths[i] = w;
+                    var isGrowing = initialFree > 0f;
+                    for (var pass = 0; pass < 4; pass++)
+                    {
+                        var curUsed = totalGaps + totalMargins;
+                        for (var i = 0; i < line.Count; i++) curUsed += itemWidths[i];
+                        var free = contentWidth - curUsed;
+                        if (Math.Abs(free) <= 0.5f) break;
+
+                        var totalFactor = 0f;
+                        for (var i = 0; i < line.Count; i++)
+                        {
+                            if (frozen[i]) continue;
+                            var factor = isGrowing
+                                ? line[i].Style.FlexGrow
+                                : line[i].Style.FlexShrink * Math.Max(1f, line[i].BaseWidth);
+                            totalFactor += factor;
+                        }
+                        if (totalFactor <= 0f) break;
+
+                        var anyClamped = false;
+                        for (var i = 0; i < line.Count; i++)
+                        {
+                            if (frozen[i]) continue;
+                            var factor = isGrowing
+                                ? line[i].Style.FlexGrow
+                                : line[i].Style.FlexShrink * Math.Max(1f, line[i].BaseWidth);
+                            if (factor <= 0f)
+                            {
+                                frozen[i] = true;
+                                continue;
+                            }
+
+                            var target = itemWidths[i] + free * (factor / totalFactor);
+                            var clamped = Math.Clamp(target, itemMinWidths[i], itemMaxWidths[i]);
+                            if (Math.Abs(clamped - target) > 0.01f)
+                            {
+                                itemWidths[i] = clamped;
+                                frozen[i] = true;
+                                anyClamped = true;
+                            }
+                        }
+
+                        if (!anyClamped)
+                        {
+                            for (var i = 0; i < line.Count; i++)
+                            {
+                                if (frozen[i]) continue;
+                                var factor = isGrowing
+                                    ? line[i].Style.FlexGrow
+                                    : line[i].Style.FlexShrink * Math.Max(1f, line[i].BaseWidth);
+                                if (factor > 0f)
+                                {
+                                    itemWidths[i] = Math.Clamp(itemWidths[i] + free * (factor / totalFactor), itemMinWidths[i], itemMaxWidths[i]);
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
 
                 var lineHeight = 0f;
@@ -1702,6 +1800,7 @@ public static class LayoutEngine
                     var item = line[i];
                     if (!item.Box.IsAnonymous)
                     {
+                        var hasFlexSizing = item.Style.FlexGrow > 0f || (initialFree < 0f && item.Style.FlexShrink > 0f);
                         LayoutBlockElement(
                             item.Box,
                             item.Element,
@@ -1710,36 +1809,55 @@ public static class LayoutEngine
                             itemWidths[i] + item.Style.MarginLeft + item.Style.MarginRight,
                             ctx,
                             0,
-                            positionedAncestor);
-                        if ((totalGrow > 0f || freeSpace < 0f) && Math.Abs(item.Box.Width - itemWidths[i]) > 0.5f)
-                        {
-                            item.Box.Width = itemWidths[i];
-                            item.Box.UpdateBoxRects();
-                        }
+                            positionedAncestor,
+                            explicitContainingHeight: explicitInnerHeight,
+                            forcedBorderBoxWidth: hasFlexSizing ? itemWidths[i] : null);
                     }
                     usedWidth += item.Box.Width;
                     var outerH = item.Box.Height + item.Style.MarginTop + item.Style.MarginBottom;
                     if (outerH > lineHeight) lineHeight = outerH;
                 }
 
+                // Single-line flex row honors explicit container height for cross-axis alignment
+                if (lines.Count == 1 && explicitInnerHeight.HasValue && explicitInnerHeight.Value > lineHeight)
+                {
+                    lineHeight = explicitInnerHeight.Value;
+                }
+
+                // Distribute remaining space to auto margins before justify-content (CSS Flexbox §8.1)
                 var remaining = Math.Max(0f, contentWidth - usedWidth);
+                var autoMarginCount = 0;
+                for (var i = 0; i < line.Count; i++)
+                {
+                    if (line[i].Style.MarginLeftAuto) autoMarginCount++;
+                    if (line[i].Style.MarginRightAuto) autoMarginCount++;
+                }
+
+                float autoMarginShare = 0f;
                 float startOffset = 0f;
                 float extraGap = 0f;
-                switch (justify)
+                if (autoMarginCount > 0 && remaining > 0f)
                 {
-                    case "flex-end" or "end" or "right": startOffset = remaining; break;
-                    case "center": startOffset = remaining * 0.5f; break;
-                    case "space-between":
-                        if (line.Count > 1) extraGap = remaining / (line.Count - 1);
-                        break;
-                    case "space-around":
-                        extraGap = remaining / line.Count;
-                        startOffset = extraGap * 0.5f;
-                        break;
-                    case "space-evenly":
-                        extraGap = remaining / (line.Count + 1);
-                        startOffset = extraGap;
-                        break;
+                    autoMarginShare = remaining / autoMarginCount;
+                }
+                else
+                {
+                    switch (justify)
+                    {
+                        case "flex-end" or "end" or "right": startOffset = remaining; break;
+                        case "center": startOffset = remaining * 0.5f; break;
+                        case "space-between":
+                            if (line.Count > 1) extraGap = remaining / (line.Count - 1);
+                            break;
+                        case "space-around":
+                            extraGap = remaining / line.Count;
+                            startOffset = extraGap * 0.5f;
+                            break;
+                        case "space-evenly":
+                            extraGap = remaining / (line.Count + 1);
+                            startOffset = extraGap;
+                            break;
+                    }
                 }
 
                 var cursorX = contentX + startOffset;
@@ -1750,7 +1868,9 @@ public static class LayoutEngine
                         ? alignItems
                         : item.Style.AlignSelf.ToLowerInvariant();
 
-                    var targetX = cursorX + item.Style.MarginLeft;
+                    var leftMargin = item.Style.MarginLeftAuto ? autoMarginShare : item.Style.MarginLeft;
+                    var rightMargin = item.Style.MarginRightAuto ? autoMarginShare : item.Style.MarginRight;
+                    var targetX = cursorX + leftMargin;
                     float targetY;
                     switch (align)
                     {
@@ -1763,10 +1883,32 @@ public static class LayoutEngine
                         case "stretch":
                             targetY = cursorY + item.Style.MarginTop;
                             var stretchedH = lineHeight - item.Style.MarginTop - item.Style.MarginBottom;
-                            if (!item.Style.Height.HasValue && stretchedH > item.Box.Height)
+                            var canStretchHeight = !item.Style.Height.HasValue && (!item.Style.HeightPercent.HasValue || !explicitInnerHeight.HasValue);
+                            if (canStretchHeight && stretchedH > item.Box.Height + 0.5f)
                             {
-                                item.Box.Height = stretchedH;
-                                item.Box.UpdateBoxRects();
+                                if (!item.Box.IsAnonymous && item.Style.Display is CssDisplay.Flex or CssDisplay.InlineFlex)
+                                {
+                                    var finalW = item.Box.Width;
+                                    var relayoutBox = new LayoutBox { Element = item.Element, Style = item.Style };
+                                    LayoutBlockElement(
+                                        relayoutBox,
+                                        item.Element,
+                                        0f,
+                                        0f,
+                                        finalW + item.Style.MarginLeft + item.Style.MarginRight,
+                                        ctx,
+                                        0,
+                                        positionedAncestor,
+                                        explicitContainingHeight: explicitInnerHeight,
+                                        forcedBorderBoxWidth: finalW,
+                                        forcedBorderBoxHeight: stretchedH);
+                                    item = (relayoutBox, item.Element, item.Style, item.BaseWidth);
+                                }
+                                else
+                                {
+                                    item.Box.Height = stretchedH;
+                                    item.Box.UpdateBoxRects();
+                                }
                             }
                             break;
                         default:
@@ -1777,7 +1919,7 @@ public static class LayoutEngine
                     item.Box.Translate(targetX - item.Box.X, targetY - item.Box.Y);
                     ApplyRelativeOffset(item.Box, item.Style);
                     flexBox.Children.Add(item.Box);
-                    cursorX += item.Style.MarginLeft + item.Box.Width + item.Style.MarginRight + mainGap + extraGap;
+                    cursorX += leftMargin + item.Box.Width + rightMargin + mainGap + extraGap;
                 }
 
                 cursorY += lineHeight;
@@ -1807,9 +1949,10 @@ public static class LayoutEngine
             }
 
             var usedHeight = Math.Max(0f, cursorY - contentY);
-            if (style.Height.HasValue && style.Height.Value > usedHeight)
+            var targetMainHeight = explicitInnerHeight ?? style.Height;
+            if (targetMainHeight.HasValue && targetMainHeight.Value > usedHeight)
             {
-                var extra = style.Height.Value - usedHeight;
+                var extra = targetMainHeight.Value - usedHeight;
                 var shift = justify switch
                 {
                     "flex-end" or "end" => extra,
@@ -1872,7 +2015,7 @@ public static class LayoutEngine
                 }
                 else
                 {
-                    var est = EstimateIntrinsicInlineWidth(cells[c].CellEl, cellStyle) + hPad;
+                    var est = EstimateIntrinsicInlineWidth(cells[c].CellEl, cellStyle, ctx);
                     colDesired[c] = Math.Max(colDesired[c], Math.Max(32f, est));
                 }
             }
@@ -2029,7 +2172,7 @@ public static class LayoutEngine
             }
             case "button":
             {
-                var label = el.TextContent.Trim();
+                var label = CollapseWhitespaceSimple(el.TextContent);
                 if (string.IsNullOrEmpty(label)) label = "Button";
                 var w = FontRegistry.MeasureTextWidth(label, style.FontSize, style.IsBold, style.IsItalic, mono, style.FontFamily) + hPad + 12f;
                 return (Math.Max(44f, w), Math.Max(26f, lineH + vPad));
@@ -2077,15 +2220,133 @@ public static class LayoutEngine
         return float.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && value >= 0f;
     }
 
-    private static float EstimateIntrinsicInlineWidth(DomElement el, ComputedStyle style)
+    private static float EstimateIntrinsicInlineWidth(DomElement el, ComputedStyle style, LayoutContext ctx)
     {
-        if (IsFormOrReplacedElement(el)) return MeasureIntrinsicSize(el, style, 2000f).Width;
-        var text = el.TextContent;
-        if (string.IsNullOrEmpty(text)) return 0f;
-        var collapsed = CollapseWhitespaceSimple(text);
-        var w = FontRegistry.MeasureTextWidth(collapsed, style.FontSize, style.IsBold, style.IsItalic, IsMonospace(style.FontFamily), style.FontFamily);
+        if (ctx.IntrinsicWidthCache.TryGetValue(el, out var cached))
+        {
+            return cached;
+        }
+
         var hPad = style.PaddingLeft + style.PaddingRight + style.BorderLeftWidth + style.BorderRightWidth;
-        return w + hPad;
+        float result;
+
+        if (style.Width.HasValue)
+        {
+            var explicitW = string.Equals(style.BoxSizing, "border-box", StringComparison.OrdinalIgnoreCase)
+                ? Math.Max(0f, style.Width.Value)
+                : Math.Max(0f, style.Width.Value + hPad);
+            result = ClampWidth(explicitW, style, hPad);
+        }
+        else if (IsFormOrReplacedElement(el))
+        {
+            result = ClampWidth(MeasureIntrinsicSize(el, style, ctx.ViewportWidth).Width, style, hPad);
+        }
+        else if (style.Display is CssDisplay.Flex or CssDisplay.InlineFlex)
+        {
+            var dir = style.FlexDirection.ToLowerInvariant();
+            var isRow = dir is "row" or "row-reverse";
+            var mainGap = isRow
+                ? (style.ColumnGap > 0f ? style.ColumnGap : style.Gap)
+                : 0f;
+
+            var innerW = 0f;
+            var childCount = 0;
+            for (var i = 0; i < el.ChildNodes.Count; i++)
+            {
+                var node = el.ChildNodes[i];
+                float childW = 0f;
+                if (node is DomElement childEl)
+                {
+                    var cs = GetStyle(childEl, ctx.Styles);
+                    if (cs.Display == CssDisplay.None || IsAbsoluteOrFixed(cs)) continue;
+                    childW = EstimateIntrinsicInlineWidth(childEl, cs, ctx) + cs.MarginLeft + cs.MarginRight;
+                }
+                else if (node is DomText tn && !string.IsNullOrWhiteSpace(tn.Data))
+                {
+                    var collapsed = CollapseWhitespaceSimple(tn.Data);
+                    childW = FontRegistry.MeasureTextWidth(collapsed, style.FontSize, style.IsBold, style.IsItalic, IsMonospace(style.FontFamily), style.FontFamily);
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (isRow)
+                {
+                    innerW += childW;
+                    childCount++;
+                }
+                else if (childW > innerW)
+                {
+                    innerW = childW;
+                }
+            }
+
+            if (isRow && childCount > 1)
+            {
+                innerW += (childCount - 1) * mainGap;
+            }
+            result = ClampWidth(innerW + hPad, style, hPad);
+        }
+        else
+        {
+            var maxLineW = 0f;
+            var currentLineW = 0f;
+            var hadNonSpace = false;
+
+            for (var i = 0; i < el.ChildNodes.Count; i++)
+            {
+                var node = el.ChildNodes[i];
+                if (node is DomText tn)
+                {
+                    if (string.IsNullOrEmpty(tn.Data)) continue;
+                    var collapsed = CollapseWhitespaceSimple(tn.Data);
+                    if (collapsed.Length > 0)
+                    {
+                        var tw = FontRegistry.MeasureTextWidth(collapsed, style.FontSize, style.IsBold, style.IsItalic, IsMonospace(style.FontFamily), style.FontFamily);
+                        if (hadNonSpace && char.IsWhiteSpace(tn.Data[0]))
+                        {
+                            tw += FontRegistry.GetCharAdvance(' ', style.FontSize, style.IsBold, style.IsItalic, IsMonospace(style.FontFamily), style.FontFamily);
+                        }
+                        currentLineW += tw;
+                        hadNonSpace = true;
+                    }
+                }
+                else if (node is DomElement childEl)
+                {
+                    var cs = GetStyle(childEl, ctx.Styles);
+                    if (cs.Display == CssDisplay.None || IsAbsoluteOrFixed(cs)) continue;
+
+                    if (childEl.TagName == "br")
+                    {
+                        if (currentLineW > maxLineW) maxLineW = currentLineW;
+                        currentLineW = 0f;
+                        hadNonSpace = false;
+                        continue;
+                    }
+
+                    var cw = EstimateIntrinsicInlineWidth(childEl, cs, ctx) + cs.MarginLeft + cs.MarginRight;
+                    if (IsBlockFormattedElement(childEl, cs))
+                    {
+                        if (currentLineW > maxLineW) maxLineW = currentLineW;
+                        currentLineW = 0f;
+                        hadNonSpace = false;
+                        if (cw > maxLineW) maxLineW = cw;
+                    }
+                    else
+                    {
+                        currentLineW += cw;
+                        hadNonSpace = true;
+                    }
+                }
+            }
+
+            if (currentLineW > maxLineW) maxLineW = currentLineW;
+            result = ClampWidth(maxLineW + hPad, style, hPad);
+        }
+
+        ctx.IntrinsicWidthCache[el] = result;
+        return result;
     }
 
     private static string CollapseWhitespaceSimple(string input)
@@ -2120,11 +2381,11 @@ public static class LayoutEngine
             : Math.Max(0f, raw.Value + horizPadBorder);
     }
 
-    private static float? ResolveBoxHeight(ComputedStyle style, float containingHeight, float vertPadBorder)
+    private static float? ResolveBoxHeight(ComputedStyle style, float? containingHeight, float vertPadBorder)
     {
         float? raw = null;
         if (style.Height.HasValue) raw = style.Height.Value;
-        else if (style.HeightPercent.HasValue) raw = containingHeight * style.HeightPercent.Value;
+        else if (style.HeightPercent.HasValue && containingHeight.HasValue) raw = containingHeight.Value * style.HeightPercent.Value;
         if (!raw.HasValue) return null;
 
         return string.Equals(style.BoxSizing, "border-box", StringComparison.OrdinalIgnoreCase)
