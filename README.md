@@ -2,6 +2,8 @@
 
 Zero-dependency, NativeAOT headless browser written in pure C# (.NET 11).
 
+> **Note:** This project is an experiment to test .NET 11 capabilities (including NativeAOT compilation with zero external dependencies). The CLI API was based on [blood-browser](https://github.com/context-dot-dev/blood-browser).
+
 Includes an HTML5 parser, CSS engine (selectors, cascade, `calc()`, Grid, `position`, `z-index`, `float`, `box-shadow`, `linear-gradient`), layout engine, software rasterizer, pure-C# image decoders (PNG/BMP/JPEG/SVG), PDF 1.4 writer with embedded images, embedded ES6+ JavaScript engine (`DotJS` with `async`/`await`, timers, Web APIs, observers, persistent storage), Markdown/readability & diffable accessibility extraction, plus Chrome DevTools Protocol (CDP), W3C WebDriver, and MCP (stdio + Streamable HTTP) servers.
 
 ## CLI
